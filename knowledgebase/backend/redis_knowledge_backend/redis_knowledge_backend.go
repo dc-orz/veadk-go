@@ -176,7 +176,7 @@ func (r *RedisKnowledgeBackend) Search(query string, opts ...map[string]any) ([]
 // SearchWithContext preserves the calling span and cancellation.
 func (r *RedisKnowledgeBackend) SearchWithContext(ctx context.Context, query string, opts ...map[string]any) (entries []ktypes.KnowledgeEntry, err error) {
 	defaultTopK := 0
-	if r.config != nil {
+	if r != nil && r.config != nil {
 		defaultTopK = r.config.TopK
 	}
 	topK := extractIntOpt("topK", defaultTopK, opts...)

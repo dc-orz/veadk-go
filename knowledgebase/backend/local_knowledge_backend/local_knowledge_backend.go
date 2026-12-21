@@ -161,21 +161,29 @@ func (l *LocalKnowledgeBackend) Search(query string, opts ...map[string]any) ([]
 
 // SearchWithContext preserves the calling span and cancellation.
 func (l *LocalKnowledgeBackend) SearchWithContext(ctx context.Context, query string, opts ...map[string]any) (results []ktypes.KnowledgeEntry, err error) {
-	topK := extractIntOpt("topK", l.topK, opts...)
+	defaultTopK := 0
+	if l != nil {
+		defaultTopK = l.topK
+	}
+	topK := extractIntOpt("topK", defaultTopK, opts...)
 	topK = extractIntOpt("top_k", topK, opts...)
 	if topK <= 0 {
-		topK = l.topK
+		topK = defaultTopK
 	}
 	ctx, finish := observability.StartKnowledgeRetrieval(ctx, ktypes.LocalBackend, query, topK)
 	defer finish(&results, &err)
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if strings.TrimSpace(query) == "" {
 		return []ktypes.KnowledgeEntry{}, nil
 	}
 
 	l.mu.RLock()
-	entries := make([]entry, len(l.entries))
-	copy(entries, l.entries)
+	// The index is append-only and entries are immutable after insertion.
+	// Snapshot the slice header so a search can start scanning immediately.
+	entries := l.entries
 	embedder := l.embedder
 	l.mu.RUnlock()
 
@@ -183,15 +191,12 @@ func (l *LocalKnowledgeBackend) SearchWithContext(ctx context.Context, query str
 		return []ktypes.KnowledgeEntry{}, nil
 	}
 
-	var scored []scoredEntry
-	if embedder != nil && hasVectors(entries) {
-		queryVector, err := embedQuery(ctx, embedder, query)
-		if err != nil {
-			return nil, err
-		}
-		scored = scoreByVector(entries, queryVector)
-	} else {
-		scored = scoreByText(entries, query)
+	scored, err := scoreEntries(ctx, entries, embedder, query)
+	if err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 
 	sort.SliceStable(scored, func(i, j int) bool {
@@ -201,12 +206,18 @@ func (l *LocalKnowledgeBackend) SearchWithContext(ctx context.Context, query str
 		return scored[i].score > scored[j].score
 	})
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if topK > len(scored) {
 		topK = len(scored)
 	}
 
 	results = make([]ktypes.KnowledgeEntry, 0, topK)
 	for _, item := range scored[:topK] {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		results = append(results, ktypes.KnowledgeEntry{
 			Content:  item.entry.content,
 			Metadata: cloneMetadata(item.entry.metadata),
@@ -257,39 +268,44 @@ func embedQuery(ctx context.Context, embedder Embedder, query string) ([]float32
 	return vectors[0], nil
 }
 
-func hasVectors(entries []entry) bool {
+func hasVectors(ctx context.Context, entries []entry) bool {
 	for _, item := range entries {
-		if len(item.vector) == 0 {
+		if len(item.vector) == 0 || ctx.Err() != nil {
 			return false
 		}
 	}
 	return true
 }
 
-func scoreByVector(entries []entry, queryVector []float32) []scoredEntry {
-	scored := make([]scoredEntry, 0, len(entries))
-	for _, item := range entries {
-		scored = append(scored, scoredEntry{
-			entry: item,
-			score: cosineSimilarity(queryVector, item.vector),
-		})
+func scoreEntries(ctx context.Context, entries []entry, embedder Embedder, query string) ([]scoredEntry, error) {
+	useVectors := embedder != nil && hasVectors(ctx, entries)
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
-	return scored
-}
+	var queryVector []float32
+	var queryTerms []string
+	if useVectors {
+		vector, err := embedQuery(ctx, embedder, query)
+		if err != nil {
+			return nil, err
+		}
+		queryVector = vector
+	} else {
+		queryTerms = tokenize(query)
+	}
 
-func scoreByText(entries []entry, query string) []scoredEntry {
-	queryTerms := tokenize(query)
 	scored := make([]scoredEntry, 0, len(entries))
 	for _, item := range entries {
-		score := lexicalScore(query, queryTerms, item.content)
-		if score > 0 {
-			scored = append(scored, scoredEntry{
-				entry: item,
-				score: score,
-			})
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if useVectors {
+			scored = append(scored, scoredEntry{entry: item, score: cosineSimilarity(queryVector, item.vector)})
+		} else if score := lexicalScore(query, queryTerms, item.content); score > 0 {
+			scored = append(scored, scoredEntry{entry: item, score: score})
 		}
 	}
-	return scored
+	return scored, nil
 }
 
 func lexicalScore(query string, queryTerms []string, content string) float64 {

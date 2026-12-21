@@ -49,6 +49,36 @@ func TestLocalKnowledgeBackendAddFromTextAndSearch(t *testing.T) {
 	assert.Equal(t, "text", results[0].Metadata[1]["source"])
 }
 
+// Cancel partway through a scan without timing a goroutine against the search.
+type cancelDuringScan struct {
+	context.Context
+	cancel context.CancelFunc
+	checks int
+}
+
+func (c *cancelDuringScan) Err() error {
+	c.checks++
+	if c.checks == 10 {
+		c.cancel()
+	}
+	return c.Context.Err()
+}
+
+func TestLocalCancelDuringScoring(t *testing.T) {
+	backend, err := NewLocalKnowledgeBackend(nil)
+	assert.NoError(t, err)
+	texts := make([]string, 2048)
+	for i := range texts {
+		texts[i] = "test document"
+	}
+	assert.NoError(t, backend.AddFromText(texts))
+	ctx, stop := context.WithCancel(t.Context())
+	defer stop()
+	hits, err := backend.(*LocalKnowledgeBackend).SearchWithContext(&cancelDuringScan{Context: ctx, cancel: stop}, "document")
+	assert.ErrorIs(t, err, context.Canceled)
+	assert.Empty(t, hits)
+}
+
 func TestLocalKnowledgeBackendSearchTopK(t *testing.T) {
 	backend, err := NewLocalKnowledgeBackend(&Config{TopK: 3})
 	assert.Nil(t, err)

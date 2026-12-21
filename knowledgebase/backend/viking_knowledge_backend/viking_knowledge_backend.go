@@ -22,8 +22,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"strings"
-	"unicode/utf8"
 
 	"github.com/volcengine/veadk-go/v2/integrations/ve_tos"
 	"github.com/volcengine/veadk-go/v2/integrations/ve_viking"
@@ -154,13 +152,10 @@ func (v *VikingKnowledgeBackend) SearchWithContext(ctx context.Context, query st
 		return nil, fmt.Errorf("%w : %w", ErrVikingKnowledgeBaseSearch, err)
 	}
 
-	if chunks != nil && chunks.Code != ve_viking.VikingKnowledgeBaseSuccessCode {
+	if chunks.Code != ve_viking.VikingKnowledgeBaseSuccessCode {
 		return nil, &businessError{fmt.Errorf("%w : with bad code %d, message:%s", ErrVikingKnowledgeBaseSearch, chunks.Code, chunks.Message)}
 	}
 
-	if err = chunks.Validate(); err != nil {
-		return nil, fmt.Errorf("%w : %w", ErrVikingKnowledgeBaseSearch, err)
-	}
 	for i, item := range chunks.Data.ResultList {
 		var metadata []map[string]any
 		if item.DocInfo.DocMeta != "" {
@@ -171,21 +166,50 @@ func (v *VikingKnowledgeBackend) SearchWithContext(ctx context.Context, query st
 		}
 
 		entry := ktypes.KnowledgeEntry{Content: item.Content, Metadata: metadata}
-		extra := map[string]any{}
-		if _, ok := entry.MetadataValue("id"); !ok && utf8.ValidString(item.PointId) && strings.TrimSpace(item.PointId) != "" {
-			extra["id"] = item.PointId
-		}
-		if _, ok := entry.MetadataValue("score"); !ok {
-			if score, present := chunks.Score(i); present {
-				extra["score"] = score
-			}
-		}
-		if len(extra) > 0 {
-			entry.Metadata = append(entry.Metadata, extra)
-		}
+		appendHitMetadata(&entry, chunks, i)
 		entries = append(entries, entry)
 	}
 	return entries, nil
+}
+
+// Preserve the shape of Viking descriptor lists for callers that iterate
+// field_name/field_value pairs. Plain map metadata keeps the flat representation.
+func appendHitMetadata(entry *ktypes.KnowledgeEntry, chunks *viking_knowledge.SearchResult, i int) {
+	id, hasID := chunks.PointID(i)
+	score, hasScore := chunks.Score(i)
+	_, existingID := entry.MetadataValue("id")
+	_, existingScore := entry.MetadataValue("score")
+	hasID = hasID && !existingID
+	hasScore = hasScore && !existingScore
+	if !hasID && !hasScore {
+		return
+	}
+	descriptors := len(entry.Metadata) > 0
+	for _, m := range entry.Metadata {
+		_, hasName := m["field_name"].(string)
+		_, hasValue := m["field_value"]
+		if !hasName || !hasValue {
+			descriptors = false
+			break
+		}
+	}
+	if descriptors {
+		if hasID {
+			entry.Metadata = append(entry.Metadata, map[string]any{"field_name": "id", "field_value": id})
+		}
+		if hasScore {
+			entry.Metadata = append(entry.Metadata, map[string]any{"field_name": "score", "field_value": score})
+		}
+		return
+	}
+	extra := map[string]any{}
+	if hasID {
+		extra["id"] = id
+	}
+	if hasScore {
+		extra["score"] = score
+	}
+	entry.Metadata = append(entry.Metadata, extra)
 }
 
 type businessError struct{ error }

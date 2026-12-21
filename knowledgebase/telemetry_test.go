@@ -25,6 +25,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -156,6 +157,54 @@ func TestBackendSearchRecordsRetrieval(t *testing.T) {
 	require.Equal(t, uint64(1), s.durations(t)[retrievalDuration].Count)
 }
 
+func TestLegacyLocalSearchStillReturnsMatches(t *testing.T) {
+	kb, err := NewKnowledgeBase(ktypes.LocalBackend)
+	require.NoError(t, err)
+	require.NoError(t, kb.Backend.AddFromText([]string{"an offline fixture"}))
+	var old legacySearcher = kb.Backend
+	hits, err := old.Search("offline")
+	require.NoError(t, err)
+	require.Len(t, hits, 1)
+	assert.Equal(t, "an offline fixture", hits[0].Content)
+}
+
+func TestLocalSearchCanceledBeforeTextScan(t *testing.T) {
+	s := collectSearch(t, sdktrace.AlwaysSample())
+	kb, err := NewKnowledgeBase(ktypes.LocalBackend)
+	require.NoError(t, err)
+	require.NoError(t, kb.Backend.AddFromText([]string{"an offline fixture"}))
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	hits, err := kb.Search(ctx, "offline")
+	require.ErrorIs(t, err, context.Canceled)
+	require.Empty(t, hits)
+	require.Len(t, s.Ended(), 1)
+	attrs := searchAttrs(s.Ended()[0])
+	assert.Equal(t, "Canceled", attrs["error.type"])
+	assert.NotContains(t, attrs, "gen_ai.retrieval.documents")
+	assert.NotContains(t, attrs, "veadk.retrieval.result_count")
+	dp := s.durations(t)[retrievalDuration]
+	kind, _ := dp.Attributes.Value("error.type")
+	assert.Equal(t, "Canceled", kind.AsString())
+}
+
+func TestLegacyBlankSearchOnNilBackend(t *testing.T) {
+	for _, backend := range []any{
+		(*local_knowledge_backend.LocalKnowledgeBackend)(nil),
+		(*redis_knowledge_backend.RedisKnowledgeBackend)(nil),
+		(*opensearch_knowledge_backend.OpenSearchKnowledgeBackend)(nil),
+	} {
+		kb, err := NewKnowledgeBase(backend)
+		require.NoError(t, err)
+		var old legacySearcher = kb.Backend
+		assert.NotPanics(t, func() {
+			hits, err := old.Search(" ")
+			assert.NoError(t, err)
+			assert.Equal(t, []ktypes.KnowledgeEntry{}, hits)
+		})
+	}
+}
+
 type overridingSearch struct {
 	*local_knowledge_backend.LocalKnowledgeBackend
 	search func(string, ...map[string]any) ([]ktypes.KnowledgeEntry, error)
@@ -171,7 +220,7 @@ func TestCustomBackendKeepsOverrideResultsAndLimits(t *testing.T) {
 	options := map[string]any{"filter": "private"}
 	docs := make([]ktypes.KnowledgeEntry, 21)
 	docs[0] = ktypes.KnowledgeEntry{Content: strings.Repeat("字", 1200), Metadata: []map[string]any{{"id": strings.Repeat("x", 257), "score": math.Inf(1), "filter": "private"}}}
-	docs[1] = ktypes.KnowledgeEntry{Content: "hidden", Metadata: []map[string]any{{"id": "kept", "score": 0}}}
+	docs[1] = ktypes.KnowledgeEntry{Content: "hidden", Metadata: []map[string]any{{"id": "kept", "score": json.Number("0")}}}
 	calls := 0
 	kb, err := NewKnowledgeBase(&overridingSearch{search: func(q string, opts ...map[string]any) ([]ktypes.KnowledgeEntry, error) {
 		calls++
@@ -250,6 +299,40 @@ func TestVikingClientRetainsRetrievalCaller(t *testing.T) {
 		assert.Equal(t, ctx.AgentName(), attrs[observability.AttrGenAIAgentName], span.Name())
 	}
 	s.durations(t) // Caller identifiers must never become histogram labels.
+}
+
+func TestKnowledgeDerivedContextKeepsCallerIdentity(t *testing.T) {
+	s := collectSearch(t, sdktrace.AlwaysSample())
+	kb := signedSearch(t, func(*http.Request) (*http.Response, error) { return reply(200, emptySearch) })
+	caller := &knowledgeCaller{agent.NewStrictContextMock(t.Context())}
+	ctx, tool := otel.Tracer(observability.ADKInstrumentationName).Start(caller, "execute_tool lookup")
+	defer tool.End()
+	timeout, stop := context.WithTimeout(ctx, time.Minute)
+	defer stop()
+	_, err := kb.Search(timeout, "ask")
+	require.NoError(t, err)
+	require.Len(t, s.Ended(), 2)
+	for _, span := range s.Ended() {
+		attrs := searchAttrs(span)
+		assert.Equal(t, caller.SessionID(), attrs[observability.AttrGenAISessionID])
+		assert.Equal(t, caller.InvocationID(), attrs[observability.AttrGenAIInvocationID])
+		assert.Equal(t, caller.UserID(), attrs[observability.AttrGenAIUserID])
+		assert.Equal(t, caller.AppName(), attrs[observability.AttrGenAIAppName])
+		assert.Equal(t, caller.AgentName(), attrs[observability.AttrGenAIAgentName])
+	}
+}
+
+func TestVikingSpanNameDoesNotOverrideOtherScopes(t *testing.T) {
+	s := collectSearch(t, sdktrace.AlwaysSample())
+	ctx := context.WithValue(t.Context(), observability.ContextKeyModelProvider, "external")
+	_, span := otel.Tracer("other").Start(ctx, "knowledge_search_knowledge")
+	span.End()
+	_, tagged := otel.Tracer("other").Start(t.Context(), "knowledge_search_knowledge",
+		trace.WithAttributes(attribute.String("gen_ai.system", "different")))
+	tagged.End()
+	require.Len(t, s.Ended(), 2)
+	assert.Equal(t, "external", searchAttrs(s.Ended()[0])["gen_ai.system"])
+	assert.Equal(t, "different", searchAttrs(s.Ended()[1])["gen_ai.system"])
 }
 
 func TestVikingSearchSpansAndContent(t *testing.T) {

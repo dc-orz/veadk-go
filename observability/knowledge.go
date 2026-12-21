@@ -221,7 +221,7 @@ func knowledgePreview(text string, limit int) (string, int) {
 	n := 0
 	for i := range text {
 		if n == limit {
-			text = text[:i]
+			text = strings.Clone(text[:i])
 			break
 		}
 		n++
@@ -242,6 +242,10 @@ func knowledgeDocuments(entries []ktypes.KnowledgeEntry) []map[string]any {
 		}
 		if raw, ok := entry.MetadataValue("score"); ok {
 			switch score := raw.(type) {
+			case json.Number:
+				if _, err := score.Float64(); err == nil && json.Valid([]byte(score)) {
+					doc["score"] = score
+				}
 			case int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64:
 				doc["score"] = score
 			case float32, float64:

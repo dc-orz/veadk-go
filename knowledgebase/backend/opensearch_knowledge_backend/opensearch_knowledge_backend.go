@@ -191,7 +191,7 @@ func (o *OpenSearchKnowledgeBackend) Search(query string, opts ...map[string]any
 // SearchWithContext preserves the calling span and cancellation.
 func (o *OpenSearchKnowledgeBackend) SearchWithContext(ctx context.Context, query string, opts ...map[string]any) (entries []ktypes.KnowledgeEntry, err error) {
 	defaultTopK := 0
-	if o.config != nil {
+	if o != nil && o.config != nil {
 		defaultTopK = o.config.TopK
 	}
 	topK := extractIntOpt("topK", defaultTopK, opts...)

@@ -15,12 +15,15 @@
 package viking_knowledge
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"reflect"
 	"strings"
 	"unicode/utf8"
+	"weak"
 
 	"github.com/volcengine/veadk-go/v2/integrations/ve_sign"
 	"github.com/volcengine/veadk-go/v2/integrations/ve_viking"
@@ -126,7 +129,7 @@ func normalizeDocFilterConds(value any) []any {
 }
 
 func (c *Client) SearchKnowledge(query string, topK int32, rerank bool, chunkDiffusionCount int32, metadata map[string]any) (*CollectionSearchKnowledgeResponse, error) {
-	result, err := c.SearchKnowledgeWithContext(context.Background(), query, topK, rerank, chunkDiffusionCount, metadata)
+	result, err := c.searchKnowledge(context.Background(), query, topK, rerank, chunkDiffusionCount, metadata, true)
 	if result == nil {
 		return nil, err
 	}
@@ -138,16 +141,59 @@ func (c *Client) SearchKnowledge(query string, topK int32, rerank bool, chunkDif
 type SearchResult struct {
 	*CollectionSearchKnowledgeResponse
 
-	hits []*searchHit
+	// Index optional fields by hit identity. Filtering or reordering ResultList
+	// must neither move scores between hits nor keep removed documents alive.
+	fields map[weak.Pointer[CollectionSearchResponseItem]]hitFields
+}
+
+type hitFields struct {
+	score, rerankScore *float64
+	chunkID            *int
+	invalidPointID     bool
+}
+
+type searchPointID struct {
+	value   string
+	invalid bool
+}
+
+// encoding/json replaces malformed UTF-8 and unpaired surrogates with U+FFFD.
+// Count only replacement characters explicitly present in the wire value.
+func (p *searchPointID) UnmarshalJSON(raw []byte) error {
+	if bytes.Equal(raw, []byte("null")) {
+		return nil
+	}
+	if err := json.Unmarshal(raw, &p.value); err != nil {
+		return err
+	}
+	decoded := strings.Count(p.value, "\uFFFD")
+	p.invalid = false
+	if decoded == 0 {
+		return nil
+	}
+	explicit := bytes.Count(raw, []byte("\uFFFD"))
+	for {
+		_, escape, found := bytes.Cut(raw, []byte{'\\'})
+		if !found {
+			break
+		}
+		if len(escape) >= 5 && bytes.EqualFold(escape[:5], []byte("ufffd")) {
+			explicit++
+		}
+		raw = escape[1:] // Skip the escaped byte, including a literal backslash.
+	}
+	p.invalid = decoded != explicit
+	return nil
 }
 
 // Decode once. The shallower wire fields shadow the value fields so the
 // legacy response still exposes numbers and new callers can detect absence.
 type searchHit struct {
 	CollectionSearchResponseItem
-	Score       *float64 `json:"score"`
-	RerankScore *float64 `json:"rerank_score"`
-	ChunkID     *int     `json:"chunk_id"`
+	PointID     searchPointID `json:"point_id"`
+	Score       *float64      `json:"score"`
+	RerankScore *float64      `json:"rerank_score"`
+	ChunkID     *int          `json:"chunk_id"`
 }
 
 func decodeSearchResult(body []byte) (*SearchResult, error) {
@@ -161,19 +207,31 @@ func decodeSearchResult(body []byte) (*SearchResult, error) {
 	if err := ve_viking.ParseJsonUseNumber(body, &wire); err != nil || wire == nil {
 		return nil, err
 	}
-	r := &SearchResult{CollectionSearchKnowledgeResponse: &wire.CollectionSearchKnowledgeResponse}
-	if wire.Data != nil {
-		r.Data = &wire.Data.CollectionSearchKnowledgeResponseData
-		r.hits = wire.Data.Hits
+	// Return independent public structs. Otherwise a pointer into the wire
+	// response would retain its hidden Hits slice after ResultList is cleared.
+	response := wire.CollectionSearchKnowledgeResponse
+	r := &SearchResult{CollectionSearchKnowledgeResponse: &response}
+	if wire.Data == nil {
+		return r, nil
 	}
-	if r.hits != nil {
-		r.Data.ResultList = make([]*CollectionSearchResponseItem, len(r.hits))
+	data := wire.Data.CollectionSearchKnowledgeResponseData
+	r.Data = &data
+	hits := wire.Data.Hits
+	if hits == nil {
+		return r, nil
 	}
-	for i, h := range r.hits {
+	data.ResultList = make([]*CollectionSearchResponseItem, len(hits))
+	r.fields = make(map[weak.Pointer[CollectionSearchResponseItem]]hitFields, len(hits))
+	for i, h := range hits {
 		if h == nil {
 			continue
 		}
 		item := &h.CollectionSearchResponseItem
+		item.PointId = h.PointID.value
+		r.fields[weak.Make(item)] = hitFields{
+			score: h.Score, rerankScore: h.RerankScore, chunkID: h.ChunkID,
+			invalidPointID: h.PointID.invalid,
+		}
 		if h.Score != nil {
 			item.Score = *h.Score
 		}
@@ -202,51 +260,77 @@ func (r *SearchResult) Validate() error {
 	return nil
 }
 
-// Score reports the original score of a hit, including an explicit zero.
+func (r *SearchResult) hit(i int) (*CollectionSearchResponseItem, hitFields) {
+	if r == nil || r.CollectionSearchKnowledgeResponse == nil || r.Data == nil || i < 0 || i >= len(r.Data.ResultList) {
+		return nil, hitFields{}
+	}
+	item := r.Data.ResultList[i]
+	return item, r.fields[weak.Make(item)]
+}
+
+// Score reports the original score of the current hit, including an explicit zero.
 func (r *SearchResult) Score(i int) (float64, bool) {
-	if i < 0 || i >= len(r.hits) || r.hits[i] == nil || r.hits[i].Score == nil {
+	_, fields := r.hit(i)
+	if fields.score == nil {
 		return 0, false
 	}
-	return *r.hits[i].Score, true
+	return *fields.score, true
+}
+
+// PointID reports a usable ID without changing the legacy decoded string.
+func (r *SearchResult) PointID(i int) (string, bool) {
+	item, fields := r.hit(i)
+	if item == nil || fields.invalidPointID || !utf8.ValidString(item.PointId) || strings.TrimSpace(item.PointId) == "" {
+		return "", false
+	}
+	return item.PointId, true
 }
 
 func (r *SearchResult) preview(limit int) []map[string]any {
 	hits := make([]map[string]any, 0, limit)
 	for i, item := range r.Data.ResultList[:min(limit, len(r.Data.ResultList))] {
 		h := map[string]any{}
-		for key, id := range map[string]string{"point_id": item.PointId, "doc_id": item.DocInfo.Docid} {
+		pointID, _ := r.PointID(i)
+		for key, id := range map[string]string{"point_id": pointID, "doc_id": item.DocInfo.Docid} {
 			if len(id) <= 256*utf8.UTFMax && utf8.ValidString(id) && utf8.RuneCountInString(id) <= 256 && strings.TrimSpace(id) != "" {
 				h[key] = id
 			}
 		}
-		n := r.hits[i]
-		if n.Score != nil {
-			h["score"] = *n.Score
+		n := r.fields[weak.Make(item)]
+		if n.score != nil {
+			h["score"] = *n.score
 		}
-		if n.RerankScore != nil {
-			h["rerank_score"] = *n.RerankScore
+		if n.rerankScore != nil {
+			h["rerank_score"] = *n.rerankScore
 		}
-		if n.ChunkID != nil {
-			h["chunk_id"] = *n.ChunkID
+		if n.chunkID != nil {
+			h["chunk_id"] = *n.chunkID
 		}
 		hits = append(hits, h)
 	}
 	return hits
 }
 
-// SearchKnowledgeWithContext propagates cancellation and the calling span to
-// the signed HTTP request. The legacy entry point uses a background context.
-func (c *Client) SearchKnowledgeWithContext(ctx context.Context, query string, topK int32, rerank bool, chunkDiffusionCount int32, metadata map[string]any) (result *SearchResult, err error) {
-	ctx, finish := observability.StartVikingKnowledgeSearch(ctx, c.Index, query, topK)
+// SearchKnowledgeWithContext propagates cancellation and the calling span.
+// A malformed success response returns an error. Nonzero business codes
+// remain available on the result and may have no data.
+func (c *Client) SearchKnowledgeWithContext(ctx context.Context, query string, topK int32, rerank bool, chunkDiffusionCount int32, metadata map[string]any) (*SearchResult, error) {
+	return c.searchKnowledge(ctx, query, topK, rerank, chunkDiffusionCount, metadata, false)
+}
+
+func (c *Client) searchKnowledge(ctx context.Context, query string, topK int32, rerank bool, chunkDiffusionCount int32, metadata map[string]any, legacy bool) (result *SearchResult, err error) {
+	collection := c.Index
+	if collection == "" {
+		collection = "<unknown_collection>"
+	}
+	ctx, finish := observability.StartVikingKnowledgeSearch(ctx, collection, query, topK)
+	var responseError error
 	defer func() {
 		p := recover()
-		observed := err
-		if result != nil && result.Code != ve_viking.VikingKnowledgeBaseSuccessCode {
-			observed = observability.ErrVikingBusiness
-		} else if observed == nil {
-			observed = result.Validate()
+		if err != nil {
+			responseError = err
 		}
-		finish(observed, p != nil, result.preview)
+		finish(responseError, p != nil, result.preview)
 		if p != nil {
 			panic(p)
 		}
@@ -268,7 +352,16 @@ func (c *Client) SearchKnowledgeWithContext(ctx context.Context, query string, t
 	if err != nil {
 		return nil, err
 	}
-	return decodeSearchResult(respBody)
+	result, err = decodeSearchResult(respBody)
+	if err != nil {
+		return nil, err
+	}
+	if result != nil && result.Code != ve_viking.VikingKnowledgeBaseSuccessCode {
+		responseError = observability.ErrVikingBusiness
+	} else if responseError = result.Validate(); responseError != nil && !legacy {
+		return nil, responseError
+	}
+	return result, nil
 }
 
 func (c *Client) CollectionDelete() (*ve_viking.CommonResponse, error) {

@@ -70,23 +70,40 @@ func (p *veadkSpanProcessor) setCommonAttributes(ctx context.Context, span sdktr
 	invocationID := FallbackInvocationID
 	agentName := FallbackAgentName
 
-	if span.Name() == vikingSpan {
+	parent, _ := trace.SpanFromContext(ctx).(sdktrace.ReadOnlySpan)
+	knowledgeName := span.Name() == retrievalSpan || span.Name() == vikingSpan
+	knowledge := knowledgeName && span.InstrumentationScope().Name == InstrumentationName
+	if knowledge && span.Name() == vikingSpan {
 		provider = "viking_knowledge"
-		// Starting retrieval wraps the ADK context. Inherit only the caller
-		// identifiers from our direct parent, never its content or provider.
-		if parent, ok := trace.SpanFromContext(ctx).(sdktrace.ReadOnlySpan); ok &&
-			parent.Name() == retrievalSpan && parent.InstrumentationScope().Name == InstrumentationName {
-			attrs := parent.Attributes()
-			sessionID = getStringAttribute(attrs, AttrGenAISessionID, sessionID)
-			userID = getStringAttribute(attrs, AttrGenAIUserID, userID)
-			appName = getStringAttribute(attrs, AttrGenAIAppName, appName)
-			invocationID = getStringAttribute(attrs, AttrGenAIInvocationID, invocationID)
-			agentName = getStringAttribute(attrs, AttrGenAIAgentName, agentName)
-		}
 	} else if value, ok := ctx.Value(ContextKeyModelProvider).(string); ok && value != "" {
 		provider = value
-	} else if parent, ok := trace.SpanFromContext(ctx).(sdktrace.ReadOnlySpan); ok {
+	} else if parent != nil {
 		provider = getStringAttribute(parent.Attributes(), AttrGenAISystem, FallbackModelProvider)
+	}
+
+	if knowledgeName && !knowledge {
+		// An unrelated instrumenter may use the same span name.
+		provider = getStringAttribute(span.Attributes(), AttrGenAISystem, provider)
+	}
+
+	// Standard context wrappers hide ADK methods. Use identifiers from the
+	// active tool or retrieval span, then prefer values from the caller itself.
+	if knowledge {
+		var attrs []attribute.KeyValue
+		if parent != nil {
+			attrs = parent.Attributes()
+		}
+		identity := func(key contextKey, attr, fallback string) string {
+			if value, ok := ctx.Value(key).(string); ok && value != "" {
+				return value
+			}
+			return getStringAttribute(attrs, attr, fallback)
+		}
+		sessionID = identity(ContextKeySessionID, AttrGenAISessionID, sessionID)
+		userID = identity(ContextKeyUserID, AttrGenAIUserID, userID)
+		appName = identity(ContextKeyAppName, AttrGenAIAppName, appName)
+		invocationID = identity(ContextKeyInvocationID, AttrGenAIInvocationID, invocationID)
+		agentName = identity(ContextKeyAgentName, AttrGenAIAgentName, agentName)
 	}
 
 	if ivc, ok := ctx.(agent.InvocationContext); ok {

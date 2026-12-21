@@ -65,7 +65,8 @@ VeADK Go 实现了以下 Span 属性类别，详见 [Python ADK Span 属性文�
 
 使用 `kb.Search(ctx, query, opts...)` 将检索挂到调用方的 Span 下。
 `LoadKnowledgeBaseTool` 已使用该入口。本地、Redis、OpenSearch 和 Viking
-后端的具体类型也提供 `SearchWithContext`。
+后端的具体类型也提供 `SearchWithContext`。本地检索会在扫描前、评分期间和排序前后检查取消状态。
+使用 `context.WithTimeout` 等方式派生上下文时，可从上下文中的值或当前父 Span 继承调用方标识。
 
 `kb.Backend.Search(query, opts...)` 已标记为弃用，仍可调用。内置后端仍会记录检索遥测，
 Viking 请求也会记录客户端遥测。旧方法会另起一条链路，无法继承调用方的取消信号。
@@ -76,12 +77,19 @@ Viking 请求也会记录客户端遥测。旧方法会另起一条链路，无�
 
 成功时记录 `veadk.retrieval.result_count`，包括零命中。失败时记录 `error.type`，省略命中数和预览。
 Viking 保持 `Metadata` 的 `[]map[string]any` 类型，根据 `point_id` 和原始分数补入缺失的 `id` 和
-`score`，包括零分。已有的同名键和 Viking `field_name` 条目优先。
+`score`，包括零分。已有的同名键和 Viking `field_name` 条目优先。如果原列表全部由
+`field_name` 和 `field_value` 键值对组成，补充字段也沿用该格式。无效的文档 ID 不会补入。
+
+Viking 客户端的 `SearchKnowledgeWithContext` 遇到 JSON `null` 等结构异常的成功响应时会返回错误。
+读取数据前仍需检查业务码。原有 `SearchKnowledge` 的返回行为保持不变。
+对原始命中过滤或排序后，`Score(i)` 返回当前位置命中的原始分数，包括显式零分。
+分数缺失时返回 `(0, false)`。
 
 下文的 Span 正文开关控制两层预览，默认关闭。开启后，`gen_ai.retrieval.query.text` 最多保留 1,024 个字符，
 `gen_ai.retrieval.documents` 为 JSON 字符串，最多包含 20 条命中，正文合计最多 1,024 个字符。
 超过 256 个字符的标识符会被省略。`veadk.knowledge.viking.request` 和 `veadk.knowledge.viking.response`
 记录有长度限制的 JSON 摘要。关闭预览后，客户端直方图仍包含集合名（`gen_ai.knowledge.collection`）。
+仅配置 `ResourceID` 时，集合名使用 `<unknown_collection>`，不会导出原始资源 ID。
 请避免在集合名中使用敏感信息，或在导出前通过指标视图过滤这个维度。
 
 ## 配置
