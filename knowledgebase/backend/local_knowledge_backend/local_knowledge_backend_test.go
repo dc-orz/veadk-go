@@ -41,7 +41,7 @@ func TestLocalKnowledgeBackendAddFromTextAndSearch(t *testing.T) {
 	}, map[string]any{"metadata": map[string]any{"tenant": "test"}})
 	assert.Nil(t, err)
 
-	results, err := backend.Search("agent kit")
+	results, err := backend.(*LocalKnowledgeBackend).SearchWithContext(t.Context(), "agent kit")
 	assert.Nil(t, err)
 	assert.Len(t, results, 1)
 	assert.Contains(t, results[0].Content, "Agent Development Kit")
@@ -60,7 +60,7 @@ func TestLocalKnowledgeBackendSearchTopK(t *testing.T) {
 	})
 	assert.Nil(t, err)
 
-	results, err := backend.Search("agent", map[string]any{"top_k": 2})
+	results, err := backend.(*LocalKnowledgeBackend).SearchWithContext(t.Context(), "agent", map[string]any{"top_k": 2})
 	assert.Nil(t, err)
 	assert.Len(t, results, 2)
 	assert.Equal(t, "agent alpha", results[0].Content)
@@ -79,7 +79,7 @@ func TestLocalKnowledgeBackendAddFromFiles(t *testing.T) {
 	err = backend.AddFromFiles([]string{file})
 	assert.Nil(t, err)
 
-	results, err := backend.Search("agent tools")
+	results, err := backend.(*LocalKnowledgeBackend).SearchWithContext(t.Context(), "agent tools")
 	assert.Nil(t, err)
 	assert.Len(t, results, 1)
 	assert.Equal(t, "local knowledge file for agent tools", results[0].Content)
@@ -103,7 +103,7 @@ func TestLocalKnowledgeBackendAddFromDirectory(t *testing.T) {
 	err = backend.AddFromDirectory(dir)
 	assert.Nil(t, err)
 
-	results, err := backend.Search("beta")
+	results, err := backend.(*LocalKnowledgeBackend).SearchWithContext(t.Context(), "beta")
 	assert.Nil(t, err)
 	assert.Len(t, results, 1)
 	assert.Equal(t, "beta knowledge", results[0].Content)
@@ -129,7 +129,7 @@ func TestLocalKnowledgeBackendEmptySearch(t *testing.T) {
 	backend, err := NewLocalKnowledgeBackend(nil)
 	assert.Nil(t, err)
 
-	results, err := backend.Search("   ")
+	results, err := backend.(*LocalKnowledgeBackend).SearchWithContext(t.Context(), "   ")
 	assert.Nil(t, err)
 	assert.Empty(t, results)
 }
@@ -148,7 +148,7 @@ func TestLocalKnowledgeBackendSearchWithEmbedder(t *testing.T) {
 	err = backend.AddFromText([]string{"cat document", "dog document"})
 	assert.Nil(t, err)
 
-	results, err := backend.Search("bark", map[string]any{"topK": 1})
+	results, err := backend.(*LocalKnowledgeBackend).SearchWithContext(t.Context(), "bark", map[string]any{"topK": 1})
 	assert.Nil(t, err)
 	assert.Len(t, results, 1)
 	assert.Equal(t, "dog document", results[0].Content)

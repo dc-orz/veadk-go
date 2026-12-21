@@ -166,6 +166,9 @@ func (r *RedisKnowledgeBackend) AddFromDirectory(directory string, opts ...map[s
 	return r.AddFromFiles(files, opts...)
 }
 
+// Search records retrieval telemetry with a background context.
+//
+// Deprecated: Use SearchWithContext to propagate the caller's trace and cancellation.
 func (r *RedisKnowledgeBackend) Search(query string, opts ...map[string]any) ([]ktypes.KnowledgeEntry, error) {
 	return r.SearchWithContext(context.Background(), query, opts...)
 }

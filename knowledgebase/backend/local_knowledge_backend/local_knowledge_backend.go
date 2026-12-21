@@ -152,6 +152,9 @@ func (l *LocalKnowledgeBackend) AddFromDirectory(directory string, opts ...map[s
 	return l.AddFromFiles(files, opts...)
 }
 
+// Search records retrieval telemetry with a background context.
+//
+// Deprecated: Use SearchWithContext to propagate the caller's trace and cancellation.
 func (l *LocalKnowledgeBackend) Search(query string, opts ...map[string]any) ([]ktypes.KnowledgeEntry, error) {
 	return l.SearchWithContext(context.Background(), query, opts...)
 }

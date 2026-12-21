@@ -130,6 +130,9 @@ func NewVikingKnowledgeBackend(cfg *Config) (_interface.KnowledgeBackend, error)
 	}, nil
 }
 
+// Search records retrieval telemetry with a background context.
+//
+// Deprecated: Use SearchWithContext to propagate the caller's trace and cancellation.
 func (v *VikingKnowledgeBackend) Search(query string, opts ...map[string]any) ([]ktypes.KnowledgeEntry, error) {
 	return v.SearchWithContext(context.Background(), query, opts...)
 }

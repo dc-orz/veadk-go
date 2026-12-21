@@ -12,7 +12,6 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/volcengine/veadk-go/v2/knowledgebase"
 	"github.com/volcengine/veadk-go/v2/knowledgebase/backend/local_knowledge_backend"
-	kbinterface "github.com/volcengine/veadk-go/v2/knowledgebase/interface"
 	"github.com/volcengine/veadk-go/v2/knowledgebase/ktypes"
 	"go.opentelemetry.io/otel"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
@@ -26,7 +25,7 @@ type knowledgeToolInvocation struct{ agent.StrictContextMock }
 func (*knowledgeToolInvocation) Artifacts() agent.Artifacts { return nil }
 
 type countedKnowledgeBackend struct {
-	kbinterface.KnowledgeBackend
+	*local_knowledge_backend.LocalKnowledgeBackend
 	searchCalls int
 	lastQuery   string
 }
@@ -34,7 +33,7 @@ type countedKnowledgeBackend struct {
 func (b *countedKnowledgeBackend) Search(query string, opts ...map[string]any) ([]ktypes.KnowledgeEntry, error) {
 	b.searchCalls++
 	b.lastQuery = query
-	return b.KnowledgeBackend.Search(query, opts...)
+	return b.SearchWithContext(context.Background(), query, opts...)
 }
 
 type runnableKnowledgeTool interface {
@@ -47,7 +46,7 @@ func newKnowledgeToolFixture(t *testing.T) (runnableKnowledgeTool, *countedKnowl
 	local, err := local_knowledge_backend.NewLocalKnowledgeBackend(nil)
 	require.NoError(t, err)
 	require.NoError(t, local.AddFromText([]string{"The knowledge base launch code is KB-4107."}))
-	backend := &countedKnowledgeBackend{KnowledgeBackend: local}
+	backend := &countedKnowledgeBackend{LocalKnowledgeBackend: local.(*local_knowledge_backend.LocalKnowledgeBackend)}
 	kb, err := knowledgebase.NewKnowledgeBase(backend)
 	require.NoError(t, err)
 	tool, err := LoadKnowledgeBaseTool(kb)

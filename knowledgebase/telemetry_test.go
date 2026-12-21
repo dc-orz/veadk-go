@@ -48,6 +48,8 @@ import (
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
 	"go.opentelemetry.io/otel/trace/noop"
+	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/session"
 )
 
 const (
@@ -76,7 +78,6 @@ func collectSearch(t *testing.T, sampler sdktrace.Sampler) searchSignals {
 	otel.SetTracerProvider(tp)
 	otel.SetMeterProvider(mp)
 	t.Cleanup(func() {
-		observability.SetVikingKnowledgeProbe(false, nil)
 		otel.SetTracerProvider(previousTP)
 		otel.SetMeterProvider(previousMP)
 		require.NoError(t, tp.Shutdown(context.Background()))
@@ -130,11 +131,17 @@ func searchAttrs(span sdktrace.ReadOnlySpan) map[string]any {
 	return attrs
 }
 
+// Keep the pre-context call signature as a compile-time compatibility check.
+type legacySearcher interface {
+	Search(string, ...map[string]any) ([]ktypes.KnowledgeEntry, error)
+}
+
 func TestBackendSearchRecordsRetrieval(t *testing.T) {
 	s := collectSearch(t, sdktrace.AlwaysSample())
 	kb, err := NewKnowledgeBase(ktypes.LocalBackend)
 	require.NoError(t, err)
-	hits, err := kb.Backend.Search("query", map[string]any{"top_k": 7})
+	var legacy legacySearcher = kb.Backend
+	hits, err := legacy.Search("query", map[string]any{"top_k": 7})
 	require.NoError(t, err)
 	require.Empty(t, hits)
 	require.Len(t, s.Ended(), 1)
@@ -215,6 +222,34 @@ func signedSearch(t *testing.T, send vikingTransport) *KnowledgeBase {
 	kb, err := NewKnowledgeBase(ktypes.VikingBackend, WithBackendConfig(cfg))
 	require.NoError(t, err)
 	return kb
+}
+
+type knowledgeCaller struct{ agent.StrictContextMock }
+
+func (*knowledgeCaller) Session() session.Session { return nil }
+func (*knowledgeCaller) Agent() agent.Agent       { return nil }
+func (*knowledgeCaller) SessionID() string        { return "session-1" }
+func (*knowledgeCaller) UserID() string           { return "user-1" }
+func (*knowledgeCaller) InvocationID() string     { return "invocation-1" }
+func (*knowledgeCaller) AppName() string          { return "app-1" }
+func (*knowledgeCaller) AgentName() string        { return "agent-1" }
+
+func TestVikingClientRetainsRetrievalCaller(t *testing.T) {
+	s := collectSearch(t, sdktrace.AlwaysSample())
+	kb := signedSearch(t, func(*http.Request) (*http.Response, error) { return reply(200, emptySearch) })
+	ctx := &knowledgeCaller{agent.NewStrictContextMock(t.Context())}
+	_, err := kb.Search(ctx, "query")
+	require.NoError(t, err)
+	require.Len(t, s.Ended(), 2)
+	for _, span := range s.Ended() {
+		attrs := searchAttrs(span)
+		assert.Equal(t, ctx.SessionID(), attrs[observability.AttrGenAISessionID], span.Name())
+		assert.Equal(t, ctx.UserID(), attrs[observability.AttrGenAIUserID], span.Name())
+		assert.Equal(t, ctx.InvocationID(), attrs[observability.AttrGenAIInvocationID], span.Name())
+		assert.Equal(t, ctx.AppName(), attrs[observability.AttrGenAIAppName], span.Name())
+		assert.Equal(t, ctx.AgentName(), attrs[observability.AttrGenAIAgentName], span.Name())
+	}
+	s.durations(t) // Caller identifiers must never become histogram labels.
 }
 
 func TestVikingSearchSpansAndContent(t *testing.T) {
@@ -337,7 +372,6 @@ func TestSearchErrorOutcome(t *testing.T) {
 	}
 }
 
-type suppressKey struct{}
 type brokenMeterProvider struct{ metric.MeterProvider }
 
 func (brokenMeterProvider) Meter(string, ...metric.MeterOption) metric.Meter {
@@ -350,20 +384,15 @@ func (brokenTracerProvider) Tracer(string, ...trace.TracerOption) trace.Tracer {
 	panic("tracer unavailable")
 }
 
-func TestSearchClientOwnership(t *testing.T) {
-	for _, mode := range []string{"absent", "legacy", "external", "dropped", "no_processor", "no_tracer", "meter_panic", "tracer_panic", "disabled"} {
+func TestLegacyVikingSearchSignals(t *testing.T) {
+	for _, mode := range []string{"default", "dropped", "no_processor", "no_tracer", "no_reader", "meter_panic", "tracer_panic", "disabled"} {
 		t.Run(mode, func(t *testing.T) {
 			sampler := sdktrace.AlwaysSample()
 			if mode == "dropped" {
 				sampler = sdktrace.NeverSample()
 			}
 			s := collectSearch(t, sampler)
-			suppress := func(ctx context.Context) context.Context {
-				return context.WithValue(ctx, suppressKey{}, true)
-			}
 			switch mode {
-			case "legacy":
-				suppress = nil
 			case "disabled":
 				t.Setenv("OTEL_SDK_DISABLED", "true")
 			case "no_processor":
@@ -372,47 +401,40 @@ func TestSearchClientOwnership(t *testing.T) {
 				defer func() { require.NoError(t, tp.Shutdown(context.Background())) }()
 			case "no_tracer":
 				otel.SetTracerProvider(noop.NewTracerProvider())
+			case "no_reader":
+				mp := sdkmetric.NewMeterProvider()
+				otel.SetMeterProvider(mp)
+				defer func() { require.NoError(t, mp.Shutdown(context.Background())) }()
 			case "tracer_panic":
 				otel.SetTracerProvider(brokenTracerProvider{})
-			}
-			active := mode != "absent" && mode != "meter_panic" && mode != "dropped"
-			if mode == "meter_panic" {
+			case "meter_panic":
 				otel.SetMeterProvider(brokenMeterProvider{})
 			}
-			observability.SetVikingKnowledgeProbe(active, suppress)
-			probeCalls := 0
 			kb := signedSearch(t, func(req *http.Request) (*http.Response, error) {
-				if active && req.Context().Value(suppressKey{}) != true {
-					probeCalls++
-				}
 				return reply(200, emptySearch)
 			})
-			hits, err := kb.Backend.Search("query")
+			// The context-free API still observes the search, starting a new trace.
+			var legacy legacySearcher = kb.Backend
+			hits, err := legacy.Search("query")
 			require.NoError(t, err)
 			require.Empty(t, hits)
-			clients := 0
-			for _, span := range s.Ended() {
-				if span.Name() == "knowledge_search_knowledge" {
-					clients++
-				}
+			if mode == "default" || mode == "no_reader" || mode == "meter_panic" {
+				spans := s.Ended()
+				require.Len(t, spans, 2)
+				client, retrieval := spans[0], spans[1]
+				assert.Equal(t, "retrieval", retrieval.Name())
+				assert.False(t, retrieval.Parent().IsValid())
+				assert.Equal(t, "knowledge_search_knowledge", client.Name())
+				assert.Equal(t, retrieval.SpanContext().SpanID(), client.Parent().SpanID())
+			} else {
+				assert.Empty(t, s.Ended())
 			}
 			durations := s.durations(t)
-			switch mode {
-			case "absent", "dropped", "meter_panic":
-				require.Zero(t, probeCalls)
-				if mode == "dropped" {
-					assert.Empty(t, s.Ended())
-				} else {
-					assert.Equal(t, 1, clients)
-				}
-				if mode != "meter_panic" {
-					assert.Equal(t, uint64(1), durations[clientDuration].Count)
-					assert.Equal(t, uint64(1), durations[retrievalDuration].Count)
-				}
-			default:
-				assert.Equal(t, 1, probeCalls)
-				assert.Zero(t, clients)
-				assert.NotContains(t, durations, clientDuration)
+			if mode == "no_reader" || mode == "meter_panic" || mode == "disabled" {
+				assert.Empty(t, durations)
+			} else {
+				assert.Equal(t, uint64(1), durations[clientDuration].Count)
+				assert.Equal(t, uint64(1), durations[retrievalDuration].Count)
 			}
 		})
 	}
@@ -468,7 +490,7 @@ func TestBlankSearchNeedsNoServiceConfiguration(t *testing.T) {
 		s := collectSearch(t, sdktrace.AlwaysSample())
 		kb, err := NewKnowledgeBase(backend)
 		require.NoError(t, err)
-		hits, err := kb.Backend.Search(" ")
+		hits, err := kb.Search(t.Context(), " ")
 		require.NoError(t, err)
 		require.Empty(t, hits)
 		require.Len(t, s.Ended(), 1)

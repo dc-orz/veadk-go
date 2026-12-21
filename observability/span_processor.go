@@ -64,19 +64,30 @@ func (p *veadkSpanProcessor) ForceFlush(context.Context) error { return nil }
 
 func (p *veadkSpanProcessor) setCommonAttributes(ctx context.Context, span sdktrace.ReadWriteSpan) {
 	provider := FallbackModelProvider
-	if value, ok := ctx.Value(ContextKeyModelProvider).(string); ok && value != "" {
-		provider = value
-	} else if parent, ok := trace.SpanFromContext(ctx).(sdktrace.ReadOnlySpan); ok {
-		provider = getStringAttribute(parent.Attributes(), AttrGenAISystem, FallbackModelProvider)
-	}
-	if span.Name() == vikingSpan {
-		provider = "viking_knowledge"
-	}
 	sessionID := FallbackSessionID
 	userID := FallbackUserID
 	appName := FallbackAppName
 	invocationID := FallbackInvocationID
 	agentName := FallbackAgentName
+
+	if span.Name() == vikingSpan {
+		provider = "viking_knowledge"
+		// Starting retrieval wraps the ADK context. Inherit only the caller
+		// identifiers from our direct parent, never its content or provider.
+		if parent, ok := trace.SpanFromContext(ctx).(sdktrace.ReadOnlySpan); ok &&
+			parent.Name() == retrievalSpan && parent.InstrumentationScope().Name == InstrumentationName {
+			attrs := parent.Attributes()
+			sessionID = getStringAttribute(attrs, AttrGenAISessionID, sessionID)
+			userID = getStringAttribute(attrs, AttrGenAIUserID, userID)
+			appName = getStringAttribute(attrs, AttrGenAIAppName, appName)
+			invocationID = getStringAttribute(attrs, AttrGenAIInvocationID, invocationID)
+			agentName = getStringAttribute(attrs, AttrGenAIAgentName, agentName)
+		}
+	} else if value, ok := ctx.Value(ContextKeyModelProvider).(string); ok && value != "" {
+		provider = value
+	} else if parent, ok := trace.SpanFromContext(ctx).(sdktrace.ReadOnlySpan); ok {
+		provider = getStringAttribute(parent.Attributes(), AttrGenAISystem, FallbackModelProvider)
+	}
 
 	if ivc, ok := ctx.(agent.InvocationContext); ok {
 		if s := ivc.Session(); s != nil {

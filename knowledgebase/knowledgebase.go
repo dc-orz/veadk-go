@@ -118,5 +118,5 @@ func (k *KnowledgeBase) Search(ctx context.Context, query string, opts ...map[st
 	}
 	_, finish := observability.StartKnowledgeRetrieval(ctx, "custom", query, 0)
 	defer finish(&entries, &err)
-	return k.Backend.Search(query, opts...)
+	return k.Backend.Search(query, opts...) //nolint:staticcheck // SA1019: Custom backends implement the original interface.
 }

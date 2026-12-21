@@ -181,6 +181,9 @@ func (o *OpenSearchKnowledgeBackend) AddFromDirectory(directory string, opts ...
 	return o.AddFromFiles(files, opts...)
 }
 
+// Search records retrieval telemetry with a background context.
+//
+// Deprecated: Use SearchWithContext to propagate the caller's trace and cancellation.
 func (o *OpenSearchKnowledgeBackend) Search(query string, opts ...map[string]any) ([]ktypes.KnowledgeEntry, error) {
 	return o.SearchWithContext(context.Background(), query, opts...)
 }

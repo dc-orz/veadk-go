@@ -22,7 +22,6 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -45,28 +44,6 @@ const (
 	maxKnowledgeHits   = 20
 	maxKnowledgeText   = 1024
 )
-
-type suppressParentKey struct{}
-
-type vikingProbe struct {
-	suppress func(context.Context) context.Context
-}
-
-var activeVikingProbe atomic.Pointer[vikingProbe]
-
-// SetVikingKnowledgeProbe registers the dedicated Viking search instrumentation.
-// A nil suppressor leaves client telemetry with the probe. A suppressor must
-// return a derived context that disables only the probe for this request, or
-// nil if unsupported. Call with active=false when uninstalling the probe.
-// Takeover requires a VeADK-configured trace exporter and an enabled duration
-// histogram. Generic HTTP instrumentation does not need to register.
-func SetVikingKnowledgeProbe(active bool, suppress func(context.Context) context.Context) {
-	if !active {
-		activeVikingProbe.Store(nil)
-		return
-	}
-	activeVikingProbe.Store(&vikingProbe{suppress: suppress})
-}
 
 type knowledgeOperation struct {
 	start     time.Time
@@ -91,15 +68,10 @@ func startKnowledge(ctx context.Context, name string, labels, spanAttrs []attrib
 	duration := "gen_ai.retrieval.duration"
 	buckets := []float64{0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60}
 	tp, mp := otel.GetTracerProvider(), otel.GetMeterProvider()
-	var probe *vikingProbe
 	if name == vikingSpan {
 		kind = trace.SpanKindClient
 		duration = "knowledge.client.operation.duration"
 		buckets = genAIClientOperationDurationBuckets
-		probe = activeVikingProbe.Load()
-		if probe != nil && (probe.suppress == nil || exportingTracerProvider.Load() != tp) {
-			return ctx, nil
-		}
 	}
 	guardKnowledgeTelemetry(func() {
 		h, err := mp.Meter(InstrumentationName).Float64Histogram(duration, metric.WithUnit("s"), metric.WithExplicitBucketBoundaries(buckets...))
@@ -107,45 +79,18 @@ func startKnowledge(ctx context.Context, name string, labels, spanAttrs []attrib
 			op.histogram = h
 		}
 	})
-	requestCtx := ctx
-	if probe != nil {
-		if op.histogram == nil {
-			return ctx, nil
-		}
-		var suppressed context.Context
-		guardKnowledgeTelemetry(func() {
-			// Reject no-op suppressors and unrelated contexts. In particular a
-			// callback must not discard cancellation, the caller's trace or values.
-			marker := new(int)
-			parent := context.WithValue(ctx, suppressParentKey{}, marker)
-			child := probe.suppress(parent)
-			if child == nil || child == parent || child.Value(suppressParentKey{}) != marker || child.Done() != ctx.Done() {
-				return
-			}
-			if !sdkDisabled() && activeVikingProbe.Load() == probe && tp == otel.GetTracerProvider() && tp == exportingTracerProvider.Load() && mp == otel.GetMeterProvider() && op.histogram.Enabled(child) {
-				suppressed = child
-			}
-		})
-		if suppressed == nil {
-			return ctx, nil
-		}
-		requestCtx = suppressed
-	}
 	guardKnowledgeTelemetry(func() {
 		parent := trace.SpanContextFromContext(ctx)
-		next, span := tp.Tracer(InstrumentationName).Start(requestCtx, name, trace.WithSpanKind(kind), trace.WithAttributes(op.labels...), trace.WithAttributes(spanAttrs...), trace.WithTimestamp(op.start))
+		next, span := tp.Tracer(InstrumentationName).Start(ctx, name, trace.WithSpanKind(kind), trace.WithAttributes(op.labels...), trace.WithAttributes(spanAttrs...), trace.WithTimestamp(op.start))
 		// A dropped span still has a distinct, valid ID. A no-op tracer may
 		// simply return the parent, which we must never modify or end.
 		sc := span.SpanContext()
 		if next != nil && sc.IsValid() && !sc.Equal(parent) {
 			op.span = span
-			requestCtx = next
+			ctx = next
 		}
 	})
-	if probe != nil && op.span == nil {
-		return ctx, nil
-	}
-	return requestCtx, op
+	return ctx, op
 }
 
 func knowledgeErrorType(err error) string {
@@ -243,7 +188,7 @@ func StartKnowledgeRetrieval(ctx context.Context, backend, query string, topK in
 	}
 }
 
-// StartVikingKnowledgeSearch negotiates ownership for exactly one search.
+// StartVikingKnowledgeSearch observes one client search.
 // The preview callback receives only the number of hits needed by the span.
 func StartVikingKnowledgeSearch(ctx context.Context, collection, query string, limit int32) (context.Context, func(error, bool, func(int) []map[string]any)) {
 	labels := []attribute.KeyValue{
