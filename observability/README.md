@@ -56,6 +56,48 @@ VeADK Go implements the following span attribute categories as documented in [Py
 - `gen_ai.span.kind` - "workflow"
 - `gen_ai.operation.name` - "invocation"
 
+## Knowledge base retrieval
+
+| What is measured | Span | Duration histogram (seconds) |
+| --- | --- | --- |
+| One logical search, including any client time | `retrieval` (INTERNAL) | `gen_ai.retrieval.duration` |
+| One Viking search request | `knowledge_search_knowledge` (CLIENT) | `knowledge.client.operation.duration` |
+
+Use `kb.Search(ctx, query, opts...)` to keep the parent span. `LoadKnowledgeBaseTool`
+passes its ADK context through this path. Local, Redis, OpenSearch and Viking
+backends also support `SearchWithContext`. Their existing `Search(query, opts...)`
+starts with a background context, so it cannot inherit the caller's trace or
+cancellation. For custom backends, use `kb.Search` to record the outer retrieval.
+A direct call to a custom backend bypasses that measurement.
+
+A successful search records `veadk.retrieval.result_count`, including zero.
+Failures use `error.type` and omit the count and previews. Viking preserves
+`Metadata` as `[]map[string]any`. It appends missing `id` and `score` values from
+`point_id` and the original score, including zero. Existing keys and Viking
+`field_name` entries take precedence over these defaults.
+
+The span content settings below apply to both layers. Previews are off by
+default. When enabled, `gen_ai.retrieval.query.text` holds up to 1,024 characters
+and `gen_ai.retrieval.documents` is a JSON string with up to 20 hits sharing
+1,024 characters of text. Identifiers longer than 256 characters are omitted.
+`veadk.knowledge.viking.request` and `veadk.knowledge.viking.response` contain
+bounded JSON summaries. The client histogram includes the collection name
+(`gen_ai.knowledge.collection`) even with previews off. Avoid sensitive
+collection names or filter this dimension in a metric view before export.
+
+### Dedicated Viking instrumentation
+
+VeADK records client telemetry by default. A dedicated Viking probe must register
+explicitly. Register `observability.SetVikingKnowledgeProbe(true, nil)` at
+startup to leave collection to the probe. If the probe supports local suppression,
+pass a function returning a child context that disables only that probe for the
+request. Return `nil` to decline. VeADK takes over only if it has installed a trace exporter on the current
+provider and the duration histogram is enabled. With an unverified external
+tracer provider, the probe keeps both signals. An unsampled trace can still
+record duration. Call
+`observability.SetVikingKnowledgeProbe(false, nil)` on uninstall. Generic HTTP
+instrumentation can stay enabled and does not register here.
+
 ## Configuration
 
 ### YAML Configuration

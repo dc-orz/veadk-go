@@ -69,6 +69,9 @@ func (p *veadkSpanProcessor) setCommonAttributes(ctx context.Context, span sdktr
 	} else if parent, ok := trace.SpanFromContext(ctx).(sdktrace.ReadOnlySpan); ok {
 		provider = getStringAttribute(parent.Attributes(), AttrGenAISystem, FallbackModelProvider)
 	}
+	if span.Name() == vikingSpan {
+		provider = "viking_knowledge"
+	}
 	sessionID := FallbackSessionID
 	userID := FallbackUserID
 	appName := FallbackAppName

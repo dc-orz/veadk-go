@@ -56,6 +56,37 @@ VeADK Go 实现了以下 Span 属性类别，详见 [Python ADK Span 属性文�
 - `gen_ai.span.kind` - "workflow"
 - `gen_ai.operation.name` - "invocation"
 
+## 知识库检索
+
+| 观测范围 | Span | 耗时直方图（秒） |
+| --- | --- | --- |
+| 一次完整检索，包含客户端耗时 | `retrieval`（INTERNAL） | `gen_ai.retrieval.duration` |
+| 一次 Viking 搜索请求 | `knowledge_search_knowledge`（CLIENT） | `knowledge.client.operation.duration` |
+
+使用 `kb.Search(ctx, query, opts...)` 保留父 Span。`LoadKnowledgeBaseTool` 通过该入口传递 ADK 上下文。
+本地、Redis、OpenSearch 和 Viking 后端也支持 `SearchWithContext`。原有的 `Search(query, opts...)`
+使用后台上下文，无法继承调用方的链路和取消信号。自定义后端通过 `kb.Search` 记录外层检索，
+直接调用自定义后端会跳过这层观测。
+
+成功时记录 `veadk.retrieval.result_count`，包括零命中。失败时记录 `error.type`，省略命中数和预览。
+Viking 保持 `Metadata` 的 `[]map[string]any` 类型，根据 `point_id` 和原始分数补入缺失的 `id` 和
+`score`，包括零分。已有的同名键和 Viking `field_name` 条目优先。
+
+下文的 Span 正文开关控制两层预览，默认关闭。开启后，`gen_ai.retrieval.query.text` 最多保留 1,024 个字符，
+`gen_ai.retrieval.documents` 为 JSON 字符串，最多包含 20 条命中，正文合计最多 1,024 个字符。
+超过 256 个字符的标识符会被省略。`veadk.knowledge.viking.request` 和 `veadk.knowledge.viking.response`
+记录有长度限制的 JSON 摘要。关闭预览后，客户端直方图仍包含集合名（`gen_ai.knowledge.collection`）。
+请避免在集合名中使用敏感信息，或在导出前通过指标视图过滤这个维度。
+
+### Viking 专用探针
+
+VeADK 默认采集客户端遥测。使用 Viking 专用探针时，需要显式注册。启动时调用
+`observability.SetVikingKnowledgeProbe(true, nil)`，由探针负责采集。若探针支持局部抑制，
+传入一个返回子上下文的函数，仅在本次请求内抑制该探针。返回 `nil` 可拒绝接管。
+VeADK 仅在当前追踪提供方已安装 VeADK 的导出器且耗时直方图可用时接管。无法确认外部追踪提供方的
+配置时，由探针保留两种信号的采集。链路未采样时仍可记录耗时。卸载探针时调用
+`observability.SetVikingKnowledgeProbe(false, nil)`。通用 HTTP 埋点可保持开启，无需注册。
+
 ## 配置
 
 ### YAML 配置

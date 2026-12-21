@@ -33,6 +33,7 @@ import (
 	"github.com/volcengine/veadk-go/v2/knowledgebase/ktypes"
 	"github.com/volcengine/veadk-go/v2/log"
 	"github.com/volcengine/veadk-go/v2/model"
+	"github.com/volcengine/veadk-go/v2/observability"
 )
 
 const (
@@ -166,21 +167,31 @@ func (r *RedisKnowledgeBackend) AddFromDirectory(directory string, opts ...map[s
 }
 
 func (r *RedisKnowledgeBackend) Search(query string, opts ...map[string]any) ([]ktypes.KnowledgeEntry, error) {
-	if strings.TrimSpace(query) == "" {
-		return []ktypes.KnowledgeEntry{}, nil
-	}
+	return r.SearchWithContext(context.Background(), query, opts...)
+}
 
-	topK := extractIntOpt("topK", r.config.TopK, opts...)
+// SearchWithContext preserves the calling span and cancellation.
+func (r *RedisKnowledgeBackend) SearchWithContext(ctx context.Context, query string, opts ...map[string]any) (entries []ktypes.KnowledgeEntry, err error) {
+	defaultTopK := 0
+	if r.config != nil {
+		defaultTopK = r.config.TopK
+	}
+	topK := extractIntOpt("topK", defaultTopK, opts...)
 	topK = extractIntOpt("top_k", topK, opts...)
 	if topK <= 0 {
-		topK = r.config.TopK
+		topK = defaultTopK
+	}
+	ctx, finish := observability.StartKnowledgeRetrieval(ctx, ktypes.RedisBackend, query, topK)
+	defer finish(&entries, &err)
+
+	if strings.TrimSpace(query) == "" {
+		return []ktypes.KnowledgeEntry{}, nil
 	}
 
 	if err := validateIndexName(r.config.Index); err != nil {
 		return nil, err
 	}
 
-	ctx := context.Background()
 	resp, err := r.embedder.EmbedTexts(ctx, &model.EmbeddingRequest{Texts: []string{query}})
 	if err != nil {
 		return nil, fmt.Errorf("%w: embed query: %w", ErrRedisKnowledgeBackend, err)

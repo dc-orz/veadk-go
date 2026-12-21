@@ -15,12 +15,15 @@
 package viking_knowledge_backend
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
+	"unicode/utf8"
 
 	"github.com/volcengine/veadk-go/v2/integrations/ve_tos"
 	"github.com/volcengine/veadk-go/v2/integrations/ve_viking"
@@ -28,6 +31,7 @@ import (
 	_interface "github.com/volcengine/veadk-go/v2/knowledgebase/interface"
 	"github.com/volcengine/veadk-go/v2/knowledgebase/ktypes"
 	"github.com/volcengine/veadk-go/v2/log"
+	"github.com/volcengine/veadk-go/v2/observability"
 	"github.com/volcengine/veadk-go/v2/utils"
 )
 
@@ -127,9 +131,18 @@ func NewVikingKnowledgeBackend(cfg *Config) (_interface.KnowledgeBackend, error)
 }
 
 func (v *VikingKnowledgeBackend) Search(query string, opts ...map[string]any) ([]ktypes.KnowledgeEntry, error) {
-	chunks, err := v.viking.SearchKnowledge(
+	return v.SearchWithContext(context.Background(), query, opts...)
+}
+
+// SearchWithContext preserves the calling span and cancellation.
+func (v *VikingKnowledgeBackend) SearchWithContext(ctx context.Context, query string, opts ...map[string]any) (entries []ktypes.KnowledgeEntry, err error) {
+	topK := utils.ExtractOptsValueWithDefault[int32]("topK", v.config.TopK, opts...)
+	ctx, finish := observability.StartKnowledgeRetrieval(ctx, ktypes.VikingBackend, query, int(topK))
+	defer finish(&entries, &err)
+
+	chunks, err := v.viking.SearchKnowledgeWithContext(ctx,
 		query,
-		utils.ExtractOptsValueWithDefault[int32]("topK", v.config.TopK, opts...),
+		topK,
 		utils.ExtractOptsValueWithDefault[bool]("rerank", *v.config.Rerank, opts...),
 		utils.ExtractOptsValueWithDefault[int32]("chunkDiffusionCount", *v.config.ChunkDiffusionCount, opts...),
 		utils.ExtractOptsValueWithDefault[map[string]any]("metadata", nil, opts...),
@@ -138,12 +151,14 @@ func (v *VikingKnowledgeBackend) Search(query string, opts ...map[string]any) ([
 		return nil, fmt.Errorf("%w : %w", ErrVikingKnowledgeBaseSearch, err)
 	}
 
-	if chunks.Code != ve_viking.VikingKnowledgeBaseSuccessCode {
-		return nil, fmt.Errorf("%w : with bad code %d, message:%s", ErrVikingKnowledgeBaseSearch, chunks.Code, chunks.Message)
+	if chunks != nil && chunks.Code != ve_viking.VikingKnowledgeBaseSuccessCode {
+		return nil, &businessError{fmt.Errorf("%w : with bad code %d, message:%s", ErrVikingKnowledgeBaseSearch, chunks.Code, chunks.Message)}
 	}
 
-	var entries []ktypes.KnowledgeEntry
-	for _, item := range chunks.Data.ResultList {
+	if err = chunks.Validate(); err != nil {
+		return nil, fmt.Errorf("%w : %w", ErrVikingKnowledgeBaseSearch, err)
+	}
+	for i, item := range chunks.Data.ResultList {
 		var metadata []map[string]any
 		if item.DocInfo.DocMeta != "" {
 			err = json.Unmarshal([]byte(item.DocInfo.DocMeta), &metadata)
@@ -151,14 +166,29 @@ func (v *VikingKnowledgeBackend) Search(query string, opts ...map[string]any) ([
 				return nil, fmt.Errorf("%w : Unmarshal DocMeta error:%w", ErrVikingKnowledgeBaseSearch, err)
 			}
 		}
-		entries = append(entries, ktypes.KnowledgeEntry{
-			Content:  item.Content,
-			Metadata: metadata,
-		})
-	}
 
+		entry := ktypes.KnowledgeEntry{Content: item.Content, Metadata: metadata}
+		extra := map[string]any{}
+		if _, ok := entry.MetadataValue("id"); !ok && utf8.ValidString(item.PointId) && strings.TrimSpace(item.PointId) != "" {
+			extra["id"] = item.PointId
+		}
+		if _, ok := entry.MetadataValue("score"); !ok {
+			if score, present := chunks.Score(i); present {
+				extra["score"] = score
+			}
+		}
+		if len(extra) > 0 {
+			entry.Metadata = append(entry.Metadata, extra)
+		}
+		entries = append(entries, entry)
+	}
 	return entries, nil
 }
+
+type businessError struct{ error }
+
+func (e *businessError) Unwrap() error        { return ErrVikingKnowledgeBaseSearch }
+func (e *businessError) Is(target error) bool { return target == observability.ErrVikingBusiness }
 
 func (v *VikingKnowledgeBackend) Index() string {
 	return v.config.Index

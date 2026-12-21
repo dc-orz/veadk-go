@@ -1,0 +1,533 @@
+// Copyright (c) 2025 Beijing Volcano Engine Technology Co., Ltd. and/or its affiliates.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package knowledgebase
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"math"
+	"net/http"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"github.com/volcengine/veadk-go/v2/integrations/ve_sign"
+	"github.com/volcengine/veadk-go/v2/integrations/ve_tos"
+	"github.com/volcengine/veadk-go/v2/integrations/ve_viking"
+	"github.com/volcengine/veadk-go/v2/integrations/ve_viking/viking_knowledge"
+	"github.com/volcengine/veadk-go/v2/knowledgebase/backend/local_knowledge_backend"
+	"github.com/volcengine/veadk-go/v2/knowledgebase/backend/opensearch_knowledge_backend"
+	"github.com/volcengine/veadk-go/v2/knowledgebase/backend/redis_knowledge_backend"
+	"github.com/volcengine/veadk-go/v2/knowledgebase/backend/viking_knowledge_backend"
+	"github.com/volcengine/veadk-go/v2/knowledgebase/ktypes"
+	"github.com/volcengine/veadk-go/v2/observability"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/metric"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"go.opentelemetry.io/otel/trace"
+	"go.opentelemetry.io/otel/trace/noop"
+)
+
+const (
+	retrievalDuration = "gen_ai.retrieval.duration"
+	clientDuration    = "knowledge.client.operation.duration"
+	emptySearch       = `{"code":0,"data":{"result_list":[]}}`
+)
+
+type searchSignals struct {
+	*tracetest.SpanRecorder
+	reader *sdkmetric.ManualReader
+}
+
+func collectSearch(t *testing.T, sampler sdktrace.Sampler) searchSignals {
+	t.Helper()
+	t.Setenv("OTEL_SDK_DISABLED", "false")
+	t.Setenv("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", "")
+	t.Setenv("OBSERVABILITY_OPENTELEMETRY_TRACE_CONTENT", "true")
+	t.Setenv("OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT", "-1")
+	t.Setenv("OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT", "-1")
+	t.Setenv("OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT", "128")
+	s := searchSignals{tracetest.NewSpanRecorder(), sdkmetric.NewManualReader()}
+	previousTP, previousMP := otel.GetTracerProvider(), otel.GetMeterProvider()
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSampler(sampler), sdktrace.WithSpanProcessor(observability.NewVeADKSpanProcessor()), sdktrace.WithSpanProcessor(s.SpanRecorder))
+	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(s.reader))
+	otel.SetTracerProvider(tp)
+	otel.SetMeterProvider(mp)
+	t.Cleanup(func() {
+		observability.SetVikingKnowledgeProbe(false, nil)
+		otel.SetTracerProvider(previousTP)
+		otel.SetMeterProvider(previousMP)
+		require.NoError(t, tp.Shutdown(context.Background()))
+		require.NoError(t, mp.Shutdown(context.Background()))
+	})
+	return s
+}
+
+func (s searchSignals) durations(t *testing.T) map[string]metricdata.HistogramDataPoint[float64] {
+	t.Helper()
+	var metrics metricdata.ResourceMetrics
+	require.NoError(t, s.reader.Collect(t.Context(), &metrics))
+	result := map[string]metricdata.HistogramDataPoint[float64]{}
+	for _, scope := range metrics.ScopeMetrics {
+		for _, m := range scope.Metrics {
+			if m.Name != retrievalDuration && m.Name != clientDuration {
+				continue
+			}
+			require.Equal(t, "s", m.Unit)
+			require.NotContains(t, result, m.Name)
+			pts := m.Data.(metricdata.Histogram[float64]).DataPoints
+			require.Len(t, pts, 1)
+			p := pts[0]
+			allowed := map[attribute.Key]bool{"gen_ai.operation.name": true, "error.type": true}
+			if m.Name == retrievalDuration {
+				allowed["veadk.knowledge.backend"] = true
+				assert.Equal(t, []float64{0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60}, p.Bounds)
+			} else {
+				for _, key := range []attribute.Key{"gen_ai.system", "gen_ai.operation.type", "gen_ai.knowledge.collection", "instrumentation_source"} {
+					allowed[key] = true
+				}
+				assert.Len(t, p.Bounds, 14)
+				for i, bound := range p.Bounds {
+					assert.Equal(t, math.Ldexp(0.01, i), bound)
+				}
+			}
+			for _, kv := range p.Attributes.ToSlice() {
+				assert.True(t, allowed[kv.Key], "unexpected metric label %q", kv.Key)
+			}
+			result[m.Name] = p
+		}
+	}
+	return result
+}
+
+func searchAttrs(span sdktrace.ReadOnlySpan) map[string]any {
+	attrs := map[string]any{}
+	for _, attr := range span.Attributes() {
+		attrs[string(attr.Key)] = attr.Value.AsInterface()
+	}
+	return attrs
+}
+
+func TestBackendSearchRecordsRetrieval(t *testing.T) {
+	s := collectSearch(t, sdktrace.AlwaysSample())
+	kb, err := NewKnowledgeBase(ktypes.LocalBackend)
+	require.NoError(t, err)
+	hits, err := kb.Backend.Search("query", map[string]any{"top_k": 7})
+	require.NoError(t, err)
+	require.Empty(t, hits)
+	require.Len(t, s.Ended(), 1)
+	span := s.Ended()[0]
+	assert.Equal(t, "retrieval", span.Name())
+	assert.False(t, span.Parent().IsValid())
+	attrs := searchAttrs(span)
+	assert.Equal(t, int64(7), attrs["gen_ai.retrieval.top_k"])
+	assert.Equal(t, int64(0), attrs["veadk.retrieval.result_count"])
+	assert.Equal(t, "[]", attrs["gen_ai.retrieval.documents"])
+	assert.Equal(t, "local", attrs["veadk.knowledge.backend"])
+	require.Equal(t, uint64(1), s.durations(t)[retrievalDuration].Count)
+}
+
+type overridingSearch struct {
+	*local_knowledge_backend.LocalKnowledgeBackend
+	search func(string, ...map[string]any) ([]ktypes.KnowledgeEntry, error)
+}
+
+func (b *overridingSearch) Search(query string, opts ...map[string]any) ([]ktypes.KnowledgeEntry, error) {
+	return b.search(query, opts...)
+}
+
+func TestCustomBackendKeepsOverrideResultsAndLimits(t *testing.T) {
+	s := collectSearch(t, sdktrace.AlwaysSample())
+	query := strings.Repeat("查", 1300)
+	options := map[string]any{"filter": "private"}
+	docs := make([]ktypes.KnowledgeEntry, 21)
+	docs[0] = ktypes.KnowledgeEntry{Content: strings.Repeat("字", 1200), Metadata: []map[string]any{{"id": strings.Repeat("x", 257), "score": math.Inf(1), "filter": "private"}}}
+	docs[1] = ktypes.KnowledgeEntry{Content: "hidden", Metadata: []map[string]any{{"id": "kept", "score": 0}}}
+	calls := 0
+	kb, err := NewKnowledgeBase(&overridingSearch{search: func(q string, opts ...map[string]any) ([]ktypes.KnowledgeEntry, error) {
+		calls++
+		require.Equal(t, query, q)
+		require.Equal(t, []map[string]any{options}, opts)
+		return docs, nil
+	}})
+	require.NoError(t, err)
+	results, err := kb.Search(t.Context(), query, options)
+	require.NoError(t, err)
+	require.Same(t, &docs[0], &results[0])
+	require.Equal(t, 1, calls)
+	require.Len(t, s.Ended(), 1)
+	attrs := searchAttrs(s.Ended()[0])
+	assert.Equal(t, "custom", attrs["veadk.knowledge.backend"])
+	assert.Equal(t, strings.Repeat("查", 1024), attrs["gen_ai.retrieval.query.text"])
+	assert.Equal(t, int64(21), attrs["veadk.retrieval.result_count"])
+	var preview []map[string]any
+	require.NoError(t, json.Unmarshal([]byte(attrs["gen_ai.retrieval.documents"].(string)), &preview))
+	require.Len(t, preview, 20)
+	assert.Equal(t, map[string]any{"content": strings.Repeat("字", 1024)}, preview[0])
+	assert.Equal(t, map[string]any{"id": "kept", "score": float64(0)}, preview[1])
+}
+
+type vikingTransport func(*http.Request) (*http.Response, error)
+
+func (f vikingTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+func reply(code int, body string) (*http.Response, error) {
+	return &http.Response{StatusCode: code, Body: io.NopCloser(strings.NewReader(body))}, nil
+}
+
+// Exercise the real request builder, body decoder, and tool-facing backend.
+// The transport intercepts every call, including constructor validation.
+func signedSearch(t *testing.T, send vikingTransport) *KnowledgeBase {
+	t.Helper()
+	old := http.DefaultClient
+	t.Cleanup(func() { http.DefaultClient = old })
+	http.DefaultClient = &http.Client{Transport: vikingTransport(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Path == viking_knowledge.CollectionInfoPath {
+			return reply(200, `{"code":0}`)
+		}
+		if req.URL.Path != viking_knowledge.SearchKnowledgePath {
+			return nil, errors.New("unexpected operation")
+		}
+		return send(req)
+	})}
+	cfg := &viking_knowledge_backend.Config{Index: "test_collection", AK: "sample", SK: "sample", Region: "cn-beijing", Project: "default", TosConfig: &ve_tos.Config{Endpoint: "https://test.invalid", Bucket: "test-knowledge", Region: "cn-beijing"}}
+	kb, err := NewKnowledgeBase(ktypes.VikingBackend, WithBackendConfig(cfg))
+	require.NoError(t, err)
+	return kb
+}
+
+func TestVikingSearchSpansAndContent(t *testing.T) {
+	for _, content := range []string{"", "true", "false"} {
+		t.Run("content_"+content, func(t *testing.T) {
+			s := collectSearch(t, sdktrace.AlwaysSample())
+			t.Setenv("OBSERVABILITY_OPENTELEMETRY_TRACE_CONTENT", content)
+			var sent trace.SpanID
+			kb := signedSearch(t, func(req *http.Request) (*http.Response, error) {
+				sent = trace.SpanContextFromContext(req.Context()).SpanID()
+				return reply(200, `{"code":0,"data":{"result_list":[
+     {"point_id":"p1","score":0,"rerank_score":0.4,"chunk_id":0,"doc_info":{"doc_id":"d1"},"content":"hit"},
+     {"point_id":"p2","score":0.25,"doc_info":{"doc_meta":"[{\"id\":\"mine\"},{\"field_name\":\"score\",\"field_value\":0.7},{\"private\":\"excluded\"}]"}},
+     {"point_id":" ","content":"third"}]}}`)
+			})
+			ctx, parent := otel.Tracer("test").Start(t.Context(), "parent")
+			defer parent.End()
+			hits, err := kb.Search(ctx, "ask", map[string]any{"topK": int32(3)})
+			require.NoError(t, err)
+			require.Len(t, hits, 3)
+			assert.Equal(t, []map[string]any{{"id": "p1", "score": float64(0)}}, hits[0].Metadata)
+			require.Len(t, hits[1].Metadata, 3)
+			assert.Equal(t, "mine", hits[1].Metadata[0]["id"])
+			assert.Nil(t, hits[2].Metadata)
+			require.Len(t, s.Ended(), 2)
+			client, retrieval := s.Ended()[0], s.Ended()[1]
+			assert.Equal(t, parent.SpanContext().SpanID(), retrieval.Parent().SpanID())
+			assert.Equal(t, retrieval.SpanContext().SpanID(), client.Parent().SpanID())
+			assert.Equal(t, sent, client.SpanContext().SpanID())
+			assert.Equal(t, "retrieval", retrieval.Name())
+			assert.Equal(t, "knowledge_search_knowledge", client.Name())
+			assert.Equal(t, trace.SpanKindInternal, retrieval.SpanKind())
+			assert.Equal(t, trace.SpanKindClient, client.SpanKind())
+			ra, ca := searchAttrs(retrieval), searchAttrs(client)
+			assert.Equal(t, "volcengine", ra["gen_ai.provider.name"])
+			assert.Equal(t, "viking_knowledge", ca["gen_ai.system"])
+			assert.Equal(t, "veadk", ca["instrumentation_source"])
+			if content == "true" {
+				assert.Equal(t, "ask", ra["gen_ai.retrieval.query.text"])
+				assert.JSONEq(t, `[{"content":"hit","id":"p1","score":0},{"id":"mine","score":0.7},{"content":"third"}]`, ra["gen_ai.retrieval.documents"].(string))
+				assert.JSONEq(t, `{"query":"ask","limit":3}`, ca["veadk.knowledge.viking.request"].(string))
+				assert.JSONEq(t, `{"result_list":[{"point_id":"p1","score":0,"rerank_score":0.4,"chunk_id":0,"doc_id":"d1"},{"point_id":"p2","score":0.25},{}]}`, ca["veadk.knowledge.viking.response"].(string))
+			} else {
+				assert.NotContains(t, ra, "gen_ai.retrieval.query.text")
+				assert.NotContains(t, ra, "gen_ai.retrieval.documents")
+				assert.NotContains(t, ca, "veadk.knowledge.viking.request")
+				assert.NotContains(t, ca, "veadk.knowledge.viking.response")
+			}
+			durations := s.durations(t)
+			rd, cd := durations[retrievalDuration], durations[clientDuration]
+			require.Equal(t, uint64(1), rd.Count)
+			require.Equal(t, uint64(1), cd.Count)
+			assert.GreaterOrEqual(t, rd.Sum, cd.Sum)
+			assert.Equal(t, attribute.NewSet(attribute.String("gen_ai.operation.name", "retrieval"), attribute.String("veadk.knowledge.backend", "viking")), rd.Attributes)
+			assert.Equal(t, attribute.NewSet(attribute.String("gen_ai.operation.name", "knowledge_search_knowledge"), attribute.String("gen_ai.system", "viking_knowledge"), attribute.String("gen_ai.operation.type", "tool"), attribute.String("gen_ai.knowledge.collection", "test_collection"), attribute.String("instrumentation_source", "veadk")), cd.Attributes)
+		})
+	}
+}
+func TestSearchErrorOutcome(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		status     int
+		body, kind string
+	}{
+		{"http", 503, "bad gateway", "503"},
+		{"business", 200, `{"code":42,"message":"private"}`, "VikingBusinessError"},
+		{"invalid", 200, "{", "*errors.errorString"},
+		{"missing", 200, `{"code":0}`, "*errors.errorString"},
+		{"missing_hit", 200, `{"code":0,"data":{"result_list":[null]}}`, "*errors.errorString"},
+		{"timeout", 0, "", "DeadlineExceeded"},
+		{"cancel", 0, "", "Canceled"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := collectSearch(t, sdktrace.AlwaysSample())
+			kb := signedSearch(t, func(req *http.Request) (*http.Response, error) {
+				if tc.name == "cancel" {
+					return nil, req.Context().Err()
+				}
+				if tc.name == "timeout" {
+					return nil, context.DeadlineExceeded
+				}
+				return reply(tc.status, tc.body)
+			})
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if tc.name == "cancel" {
+				cancel()
+			}
+			hits, err := kb.Search(ctx, "private")
+			require.ErrorIs(t, err, viking_knowledge_backend.ErrVikingKnowledgeBaseSearch)
+			require.Nil(t, hits)
+			if tc.name == "cancel" {
+				require.ErrorIs(t, err, context.Canceled)
+			}
+			if tc.name == "timeout" {
+				require.ErrorIs(t, err, context.DeadlineExceeded)
+			}
+			if tc.name == "http" {
+				var status *ve_sign.HTTPError
+				require.ErrorAs(t, err, &status)
+				require.Equal(t, 503, status.StatusCode)
+			}
+			require.Len(t, s.Ended(), 2)
+			for _, span := range s.Ended() {
+				attrs := searchAttrs(span)
+				assert.Equal(t, codes.Error, span.Status().Code)
+				assert.Equal(t, tc.kind, attrs["error.type"])
+				assert.NotContains(t, attrs, "veadk.retrieval.result_count")
+				assert.NotContains(t, attrs, "gen_ai.retrieval.query.text")
+				assert.NotContains(t, attrs, "veadk.knowledge.viking.request")
+			}
+			histograms := s.durations(t)
+			require.Len(t, histograms, 2)
+			for _, p := range histograms {
+				require.Equal(t, uint64(1), p.Count)
+				kind, _ := p.Attributes.Value("error.type")
+				assert.Equal(t, tc.kind, kind.AsString())
+			}
+		})
+	}
+}
+
+type suppressKey struct{}
+type brokenMeterProvider struct{ metric.MeterProvider }
+
+func (brokenMeterProvider) Meter(string, ...metric.MeterOption) metric.Meter {
+	panic("meter unavailable")
+}
+
+type brokenTracerProvider struct{ trace.TracerProvider }
+
+func (brokenTracerProvider) Tracer(string, ...trace.TracerOption) trace.Tracer {
+	panic("tracer unavailable")
+}
+
+func TestSearchClientOwnership(t *testing.T) {
+	for _, mode := range []string{"absent", "legacy", "external", "dropped", "no_processor", "no_tracer", "meter_panic", "tracer_panic", "disabled"} {
+		t.Run(mode, func(t *testing.T) {
+			sampler := sdktrace.AlwaysSample()
+			if mode == "dropped" {
+				sampler = sdktrace.NeverSample()
+			}
+			s := collectSearch(t, sampler)
+			suppress := func(ctx context.Context) context.Context {
+				return context.WithValue(ctx, suppressKey{}, true)
+			}
+			switch mode {
+			case "legacy":
+				suppress = nil
+			case "disabled":
+				t.Setenv("OTEL_SDK_DISABLED", "true")
+			case "no_processor":
+				tp := sdktrace.NewTracerProvider()
+				otel.SetTracerProvider(tp)
+				defer func() { require.NoError(t, tp.Shutdown(context.Background())) }()
+			case "no_tracer":
+				otel.SetTracerProvider(noop.NewTracerProvider())
+			case "tracer_panic":
+				otel.SetTracerProvider(brokenTracerProvider{})
+			}
+			active := mode != "absent" && mode != "meter_panic" && mode != "dropped"
+			if mode == "meter_panic" {
+				otel.SetMeterProvider(brokenMeterProvider{})
+			}
+			observability.SetVikingKnowledgeProbe(active, suppress)
+			probeCalls := 0
+			kb := signedSearch(t, func(req *http.Request) (*http.Response, error) {
+				if active && req.Context().Value(suppressKey{}) != true {
+					probeCalls++
+				}
+				return reply(200, emptySearch)
+			})
+			hits, err := kb.Backend.Search("query")
+			require.NoError(t, err)
+			require.Empty(t, hits)
+			clients := 0
+			for _, span := range s.Ended() {
+				if span.Name() == "knowledge_search_knowledge" {
+					clients++
+				}
+			}
+			durations := s.durations(t)
+			switch mode {
+			case "absent", "dropped", "meter_panic":
+				require.Zero(t, probeCalls)
+				if mode == "dropped" {
+					assert.Empty(t, s.Ended())
+				} else {
+					assert.Equal(t, 1, clients)
+				}
+				if mode != "meter_panic" {
+					assert.Equal(t, uint64(1), durations[clientDuration].Count)
+					assert.Equal(t, uint64(1), durations[retrievalDuration].Count)
+				}
+			default:
+				assert.Equal(t, 1, probeCalls)
+				assert.Zero(t, clients)
+				assert.NotContains(t, durations, clientDuration)
+			}
+		})
+	}
+}
+
+func TestConcurrentNestedSearchScopes(t *testing.T) {
+	s := collectSearch(t, sdktrace.AlwaysSample())
+	var calls atomic.Int32
+	var kb *KnowledgeBase
+	kb = signedSearch(t, func(req *http.Request) (*http.Response, error) {
+		calls.Add(1)
+		ctx := req.Context()
+		var payload struct{ Query string }
+		if err := json.NewDecoder(req.Body).Decode(&payload); err != nil {
+			return nil, err
+		}
+		if payload.Query == "outer" {
+			if _, err := kb.Search(ctx, "inner"); err != nil {
+				return nil, err
+			}
+		}
+		return reply(200, emptySearch)
+	})
+	var group sync.WaitGroup
+	for range 8 {
+		group.Go(func() {
+			_, err := kb.Search(t.Context(), "outer")
+			assert.NoError(t, err)
+		})
+	}
+	group.Wait()
+	assert.Equal(t, int32(16), calls.Load())
+	require.Len(t, s.Ended(), 32)
+	byID := map[trace.SpanID]sdktrace.ReadOnlySpan{}
+	for _, span := range s.Ended() {
+		byID[span.SpanContext().SpanID()] = span
+	}
+	for _, span := range s.Ended() {
+		if span.Name() == "knowledge_search_knowledge" {
+			parent := byID[span.Parent().SpanID()]
+			require.NotNil(t, parent)
+			assert.Equal(t, "retrieval", parent.Name())
+			assert.Equal(t, span.SpanContext().TraceID(), parent.SpanContext().TraceID())
+		}
+	}
+	durations := s.durations(t)
+	assert.Equal(t, uint64(16), durations[clientDuration].Count)
+	assert.Equal(t, uint64(16), durations[retrievalDuration].Count)
+}
+
+func TestBlankSearchNeedsNoServiceConfiguration(t *testing.T) {
+	for _, backend := range []any{&redis_knowledge_backend.RedisKnowledgeBackend{}, &opensearch_knowledge_backend.OpenSearchKnowledgeBackend{}} {
+		s := collectSearch(t, sdktrace.AlwaysSample())
+		kb, err := NewKnowledgeBase(backend)
+		require.NoError(t, err)
+		hits, err := kb.Backend.Search(" ")
+		require.NoError(t, err)
+		require.Empty(t, hits)
+		require.Len(t, s.Ended(), 1)
+		assert.Equal(t, int64(0), searchAttrs(s.Ended()[0])["veadk.retrieval.result_count"])
+	}
+}
+
+func TestVikingLegacyClientCountsEveryAttempt(t *testing.T) {
+	s := collectSearch(t, sdktrace.AlwaysSample())
+	old := http.DefaultClient
+	t.Cleanup(func() { http.DefaultClient = old })
+	attempts := 0
+	http.DefaultClient = &http.Client{Transport: vikingTransport(func(*http.Request) (*http.Response, error) {
+		attempts++
+		switch attempts {
+		case 1:
+			return reply(503, "unavailable")
+		case 2:
+			return reply(200, `{"code":0,"data":{"count":1,"result_list":[{"point_id":"p","score":0.3,"chunk_id":7,"rerank_score":0.5,"content":"hit"}]}}`)
+		default:
+			return reply(200, `{"code":42,"message":"business failure"}`)
+		}
+	})}
+	client := &viking_knowledge.Client{ClientConfig: &ve_viking.ClientConfig{AK: "sample", SK: "sample", Index: "test_collection", Project: "default", Region: "cn-beijing"}}
+	search := func() (*viking_knowledge.CollectionSearchKnowledgeResponse, error) {
+		return client.SearchKnowledge("retry", 3, false, 0, nil)
+	}
+	_, err := search()
+	var status *ve_sign.HTTPError
+	require.ErrorAs(t, err, &status)
+	require.Equal(t, 503, status.StatusCode)
+	response, err := search()
+	require.NoError(t, err)
+	require.Len(t, response.Data.ResultList, 1)
+	item := response.Data.ResultList[0]
+	assert.Equal(t, "p", item.PointId)
+	assert.Equal(t, 7, item.ChunkId)
+	assert.Equal(t, 0.3, item.Score)
+	assert.Equal(t, 0.5, item.RerankScore)
+	response, err = search()
+	require.NoError(t, err)
+	assert.EqualValues(t, 42, response.Code)
+	require.Len(t, s.Ended(), 3)
+	assert.Equal(t, "503", searchAttrs(s.Ended()[0])["error.type"])
+	assert.NotContains(t, searchAttrs(s.Ended()[1]), "error.type")
+	assert.Equal(t, "VikingBusinessError", searchAttrs(s.Ended()[2])["error.type"])
+	var rm metricdata.ResourceMetrics
+	require.NoError(t, s.reader.Collect(t.Context(), &rm))
+	counts := map[string]uint64{}
+	for _, scope := range rm.ScopeMetrics {
+		for _, m := range scope.Metrics {
+			if m.Name != clientDuration {
+				continue
+			}
+			for _, pt := range m.Data.(metricdata.Histogram[float64]).DataPoints {
+				kind, _ := pt.Attributes.Value("error.type")
+				counts[kind.AsString()] += pt.Count
+			}
+		}
+	}
+	assert.Equal(t, map[string]uint64{"503": 1, "": 1, "VikingBusinessError": 1}, counts)
+}

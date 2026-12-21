@@ -4,6 +4,7 @@
 package builtin_tools
 
 import (
+	"context"
 	"encoding/json"
 	"testing"
 
@@ -13,6 +14,9 @@ import (
 	"github.com/volcengine/veadk-go/v2/knowledgebase/backend/local_knowledge_backend"
 	kbinterface "github.com/volcengine/veadk-go/v2/knowledgebase/interface"
 	"github.com/volcengine/veadk-go/v2/knowledgebase/ktypes"
+	"go.opentelemetry.io/otel"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/genai"
 )
@@ -105,4 +109,30 @@ func TestLoadKnowledgeBaseToolRunRejectsInvalidArguments(t *testing.T) {
 			assert.Zero(t, backend.searchCalls)
 		})
 	}
+}
+
+func TestKnowledgeToolUsesCallingSpan(t *testing.T) {
+	t.Setenv("OTEL_SDK_DISABLED", "false")
+	old := otel.GetTracerProvider()
+	rec := tracetest.NewSpanRecorder()
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSampler(sdktrace.AlwaysSample()), sdktrace.WithSpanProcessor(rec))
+	otel.SetTracerProvider(tp)
+	t.Cleanup(func() {
+		otel.SetTracerProvider(old)
+		require.NoError(t, tp.Shutdown(context.Background()))
+	})
+	kb, err := knowledgebase.NewKnowledgeBase(ktypes.LocalBackend)
+	require.NoError(t, err)
+	tool, err := LoadKnowledgeBaseTool(kb)
+	require.NoError(t, err)
+	ctx, parent := otel.Tracer("test").Start(t.Context(), "execute_tool knowledge_base")
+	defer parent.End()
+	invocation := &knowledgeToolInvocation{StrictContextMock: agent.NewStrictContextMock(ctx)}
+	toolCtx := agent.NewToolContext(invocation, "test-call", nil, nil)
+	_, err = tool.(runnableKnowledgeTool).Run(toolCtx, map[string]any{"query": "test"})
+	require.NoError(t, err)
+	require.Len(t, rec.Ended(), 1)
+	span := rec.Ended()[0]
+	assert.Equal(t, "retrieval", span.Name())
+	assert.Equal(t, parent.SpanContext().SpanID(), span.Parent().SpanID())
 }

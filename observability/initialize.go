@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/volcengine/veadk-go/v2/configs"
@@ -29,8 +30,11 @@ import (
 )
 
 var (
-	initConfigOnce sync.Once
-	initErr        error
+	// OTel Go has no public processor lookup. Only this SDK instance is
+	// known to have had a VeADK export processor installed.
+	exportingTracerProvider atomic.Pointer[sdktrace.TracerProvider]
+	initConfigOnce          sync.Once
+	initErr                 error
 	// ErrNoExporters is returned when no exporters are configured.
 	ErrNoExporters = errors.New("observability disabled: no exporters configured")
 )
@@ -79,6 +83,7 @@ func Shutdown(ctx context.Context) error {
 	// 1. Shutdown TracerProvider
 	tp := otel.GetTracerProvider()
 	if sdkTP, ok := tp.(*sdktrace.TracerProvider); ok {
+		exportingTracerProvider.CompareAndSwap(sdkTP, nil)
 		if err := sdkTP.ForceFlush(ctx); err != nil {
 			log.Error("Failed to force flush TracerProvider", "err", err)
 			errs = append(errs, err)
@@ -159,6 +164,7 @@ func setGlobalTracerProvider(exp sdktrace.SpanExporter, spanProcessors ...sdktra
 			sdkTP.RegisterSpanProcessor(sp)
 		}
 		sdkTP.RegisterSpanProcessor(finalProcessor)
+		exportingTracerProvider.Store(sdkTP)
 		return
 	}
 
@@ -177,6 +183,7 @@ func setGlobalTracerProvider(exp sdktrace.SpanExporter, spanProcessors ...sdktra
 	)
 
 	otel.SetTracerProvider(tp)
+	exportingTracerProvider.Store(tp)
 }
 
 func initializeTraceProvider(ctx context.Context, cfg *configs.OpenTelemetryConfig) (bool, error) {

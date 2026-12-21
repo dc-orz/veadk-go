@@ -28,6 +28,7 @@ import (
 
 	_interface "github.com/volcengine/veadk-go/v2/knowledgebase/interface"
 	"github.com/volcengine/veadk-go/v2/knowledgebase/ktypes"
+	"github.com/volcengine/veadk-go/v2/observability"
 )
 
 const (
@@ -152,14 +153,21 @@ func (l *LocalKnowledgeBackend) AddFromDirectory(directory string, opts ...map[s
 }
 
 func (l *LocalKnowledgeBackend) Search(query string, opts ...map[string]any) ([]ktypes.KnowledgeEntry, error) {
-	if strings.TrimSpace(query) == "" {
-		return []ktypes.KnowledgeEntry{}, nil
-	}
+	return l.SearchWithContext(context.Background(), query, opts...)
+}
 
+// SearchWithContext preserves the calling span and cancellation.
+func (l *LocalKnowledgeBackend) SearchWithContext(ctx context.Context, query string, opts ...map[string]any) (results []ktypes.KnowledgeEntry, err error) {
 	topK := extractIntOpt("topK", l.topK, opts...)
 	topK = extractIntOpt("top_k", topK, opts...)
 	if topK <= 0 {
 		topK = l.topK
+	}
+	ctx, finish := observability.StartKnowledgeRetrieval(ctx, ktypes.LocalBackend, query, topK)
+	defer finish(&results, &err)
+
+	if strings.TrimSpace(query) == "" {
+		return []ktypes.KnowledgeEntry{}, nil
 	}
 
 	l.mu.RLock()
@@ -174,7 +182,7 @@ func (l *LocalKnowledgeBackend) Search(query string, opts ...map[string]any) ([]
 
 	var scored []scoredEntry
 	if embedder != nil && hasVectors(entries) {
-		queryVector, err := embedQuery(context.Background(), embedder, query)
+		queryVector, err := embedQuery(ctx, embedder, query)
 		if err != nil {
 			return nil, err
 		}
@@ -194,7 +202,7 @@ func (l *LocalKnowledgeBackend) Search(query string, opts ...map[string]any) ([]
 		topK = len(scored)
 	}
 
-	results := make([]ktypes.KnowledgeEntry, 0, topK)
+	results = make([]ktypes.KnowledgeEntry, 0, topK)
 	for _, item := range scored[:topK] {
 		results = append(results, ktypes.KnowledgeEntry{
 			Content:  item.entry.content,

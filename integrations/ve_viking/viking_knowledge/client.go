@@ -15,11 +15,16 @@
 package viking_knowledge
 
 import (
+	"context"
+	"errors"
 	"net/http"
 	"reflect"
+	"strings"
+	"unicode/utf8"
 
 	"github.com/volcengine/veadk-go/v2/integrations/ve_sign"
 	"github.com/volcengine/veadk-go/v2/integrations/ve_viking"
+	"github.com/volcengine/veadk-go/v2/observability"
 )
 
 const (
@@ -121,6 +126,132 @@ func normalizeDocFilterConds(value any) []any {
 }
 
 func (c *Client) SearchKnowledge(query string, topK int32, rerank bool, chunkDiffusionCount int32, metadata map[string]any) (*CollectionSearchKnowledgeResponse, error) {
+	result, err := c.SearchKnowledgeWithContext(context.Background(), query, topK, rerank, chunkDiffusionCount, metadata)
+	if result == nil {
+		return nil, err
+	}
+	return result.CollectionSearchKnowledgeResponse, err
+}
+
+// SearchResult retains the presence of optional numeric hit fields without
+// changing the existing client's value-typed response fields.
+type SearchResult struct {
+	*CollectionSearchKnowledgeResponse
+
+	hits []*searchHit
+}
+
+// Decode once. The shallower wire fields shadow the value fields so the
+// legacy response still exposes numbers and new callers can detect absence.
+type searchHit struct {
+	CollectionSearchResponseItem
+	Score       *float64 `json:"score"`
+	RerankScore *float64 `json:"rerank_score"`
+	ChunkID     *int     `json:"chunk_id"`
+}
+
+func decodeSearchResult(body []byte) (*SearchResult, error) {
+	var wire *struct {
+		CollectionSearchKnowledgeResponse
+		Data *struct {
+			CollectionSearchKnowledgeResponseData
+			Hits []*searchHit `json:"result_list"`
+		} `json:"data"`
+	}
+	if err := ve_viking.ParseJsonUseNumber(body, &wire); err != nil || wire == nil {
+		return nil, err
+	}
+	r := &SearchResult{CollectionSearchKnowledgeResponse: &wire.CollectionSearchKnowledgeResponse}
+	if wire.Data != nil {
+		r.Data = &wire.Data.CollectionSearchKnowledgeResponseData
+		r.hits = wire.Data.Hits
+	}
+	if r.hits != nil {
+		r.Data.ResultList = make([]*CollectionSearchResponseItem, len(r.hits))
+	}
+	for i, h := range r.hits {
+		if h == nil {
+			continue
+		}
+		item := &h.CollectionSearchResponseItem
+		if h.Score != nil {
+			item.Score = *h.Score
+		}
+		if h.RerankScore != nil {
+			item.RerankScore = *h.RerankScore
+		}
+		if h.ChunkID != nil {
+			item.ChunkId = *h.ChunkID
+		}
+		r.Data.ResultList[i] = item
+	}
+	return r, nil
+}
+
+// Validate checks the result shape before converting successful hits. Keep
+// the legacy client's raw return value intact, including business failures.
+func (r *SearchResult) Validate() error {
+	if r == nil || r.CollectionSearchKnowledgeResponse == nil || r.Data == nil {
+		return errors.New("missing Viking search data")
+	}
+	for _, item := range r.Data.ResultList {
+		if item == nil {
+			return errors.New("missing Viking search hit")
+		}
+	}
+	return nil
+}
+
+// Score reports the original score of a hit, including an explicit zero.
+func (r *SearchResult) Score(i int) (float64, bool) {
+	if i < 0 || i >= len(r.hits) || r.hits[i] == nil || r.hits[i].Score == nil {
+		return 0, false
+	}
+	return *r.hits[i].Score, true
+}
+
+func (r *SearchResult) preview(limit int) []map[string]any {
+	hits := make([]map[string]any, 0, limit)
+	for i, item := range r.Data.ResultList[:min(limit, len(r.Data.ResultList))] {
+		h := map[string]any{}
+		for key, id := range map[string]string{"point_id": item.PointId, "doc_id": item.DocInfo.Docid} {
+			if len(id) <= 256*utf8.UTFMax && utf8.ValidString(id) && utf8.RuneCountInString(id) <= 256 && strings.TrimSpace(id) != "" {
+				h[key] = id
+			}
+		}
+		n := r.hits[i]
+		if n.Score != nil {
+			h["score"] = *n.Score
+		}
+		if n.RerankScore != nil {
+			h["rerank_score"] = *n.RerankScore
+		}
+		if n.ChunkID != nil {
+			h["chunk_id"] = *n.ChunkID
+		}
+		hits = append(hits, h)
+	}
+	return hits
+}
+
+// SearchKnowledgeWithContext propagates cancellation and the calling span to
+// the signed HTTP request. The legacy entry point uses a background context.
+func (c *Client) SearchKnowledgeWithContext(ctx context.Context, query string, topK int32, rerank bool, chunkDiffusionCount int32, metadata map[string]any) (result *SearchResult, err error) {
+	ctx, finish := observability.StartVikingKnowledgeSearch(ctx, c.Index, query, topK)
+	defer func() {
+		p := recover()
+		observed := err
+		if result != nil && result.Code != ve_viking.VikingKnowledgeBaseSuccessCode {
+			observed = observability.ErrVikingBusiness
+		} else if observed == nil {
+			observed = result.Validate()
+		}
+		finish(observed, p != nil, result.preview)
+		if p != nil {
+			panic(p)
+		}
+	}()
+
 	searchKnowledgeReqParams := c.generateSearchKnowledgeReqParams(query, topK, metadata, rerank, chunkDiffusionCount)
 
 	respBody, err := ve_sign.VeRequest{
@@ -133,16 +264,11 @@ func (c *Client) SearchKnowledge(query string, topK int32, rerank bool, chunkDif
 		Region:  c.Region,
 		Header:  ve_viking.BuildHeaders(c.ClientConfig),
 		Body:    searchKnowledgeReqParams,
-	}.DoRequest()
+	}.DoRequestWithContext(ctx, nil)
 	if err != nil {
 		return nil, err
 	}
-	var searchKnowledgeResp *CollectionSearchKnowledgeResponse
-	err = ve_viking.ParseJsonUseNumber(respBody, &searchKnowledgeResp)
-	if err != nil {
-		return nil, err
-	}
-	return searchKnowledgeResp, nil
+	return decodeSearchResult(respBody)
 }
 
 func (c *Client) CollectionDelete() (*ve_viking.CommonResponse, error) {
