@@ -65,7 +65,7 @@ func (p *veadkSpanProcessor) ForceFlush(context.Context) error { return nil }
 
 func (p *veadkSpanProcessor) setCommonAttributes(ctx context.Context, span sdktrace.ReadWriteSpan) {
 	provider := FallbackModelProvider
-	parent, _ := trace.SpanFromContext(ctx).(sdktrace.ReadOnlySpan)
+	parent, _ := trace.SpanFromContext(ctx).(sdktrace.ReadWriteSpan)
 	knowledgeName := span.Name() == retrievalSpan || span.Name() == vikingSpan
 	knowledge := knowledgeName && span.InstrumentationScope().Name == InstrumentationName
 	if knowledge && span.Name() == vikingSpan {
@@ -73,7 +73,7 @@ func (p *veadkSpanProcessor) setCommonAttributes(ctx context.Context, span sdktr
 	} else if value, ok := ctx.Value(ContextKeyModelProvider).(string); ok && value != "" {
 		provider = value
 	} else if parent != nil {
-		provider = parentModelProvider(ctx, parent)
+		provider = getStringAttribute(parentAttributes(ctx, parent), AttrGenAISystem, FallbackModelProvider)
 	}
 
 	if knowledgeName && !knowledge {
@@ -124,6 +124,20 @@ type retrievalStart struct {
 
 func (s *retrievalStart) retrievalStartState() *retrievalStart { return s }
 
+func (s *retrievalStart) bind(original, next context.Context, span trace.Span) context.Context {
+	// Dropped spans and providers without our processor have no OnStart
+	// snapshot. Resolve the original ADK context in that case.
+	s.once.Do(func() {
+		parent, _ := trace.SpanFromContext(original).(sdktrace.ReadWriteSpan)
+		s.saved = &retrievalCaller{spanCaller: resolveSpanCaller(original, parent, retrievalSpan)}
+		if recorded, ok := span.(sdktrace.ReadOnlySpan); ok && span.IsRecording() {
+			s.saved.initial = visibleCallerAttributes(recorded.Attributes())
+		}
+	})
+	sc := span.SpanContext()
+	return context.WithValue(next, retrievalCallerKey{sc.TraceID(), sc.SpanID()}, s.saved)
+}
+
 // Preserve ADK interfaces for the sampler and other processors too.
 func (s *retrievalStart) wrap(ctx context.Context) context.Context {
 	switch c := ctx.(type) {
@@ -157,15 +171,6 @@ type retrievalCallerKey struct {
 type retrievalCaller struct {
 	spanCaller
 	initial map[string]string
-	// SDK Attributes deduplicates in place. Serialize live reads and the
-	// transition to the detached values used while and after ending.
-	mu    sync.Mutex
-	final *retrievalValues
-}
-
-type retrievalValues struct {
-	provider string
-	edits    map[string]string
 }
 
 func retrievalCallerFromContext(ctx context.Context) *retrievalCaller {
@@ -174,55 +179,25 @@ func retrievalCallerFromContext(ctx context.Context) *retrievalCaller {
 	return saved
 }
 
-func parentModelProvider(ctx context.Context, parent sdktrace.ReadOnlySpan) string {
-	if saved := retrievalCallerFromContext(ctx); saved != nil {
-		saved.mu.Lock()
-		defer saved.mu.Unlock()
-		if saved.final != nil {
-			return saved.final.provider
-		}
+func isCallerAttribute(key attribute.Key) bool {
+	switch key {
+	case AttrGenAISessionID, AttrSessionID, AttrGenAIUserID, AttrUserID,
+		AttrGenAIAppName, AttrAppNameUnderline, AttrAppNameDot,
+		AttrGenAIInvocationID, AttrInvocationID, AttrGenAIAgentName, AttrAgentName, AttrAgentNameDot:
+		return true
 	}
-	return getStringAttribute(parent.Attributes(), AttrGenAISystem, FallbackModelProvider)
+	return false
 }
 
 // Copy just the identity strings. The SDK can reuse the Attributes slice.
 func visibleCallerAttributes(attrs []attribute.KeyValue) map[string]string {
 	values := make(map[string]string, 12)
 	for _, kv := range attrs {
-		switch kv.Key {
-		case AttrGenAISessionID, AttrSessionID, AttrGenAIUserID, AttrUserID,
-			AttrGenAIAppName, AttrAppNameUnderline, AttrAppNameDot,
-			AttrGenAIInvocationID, AttrInvocationID, AttrGenAIAgentName, AttrAgentName, AttrAgentNameDot:
-			if kv.Value.Type() == attribute.STRING {
-				values[string(kv.Key)] = kv.Value.AsString()
-			}
+		if kv.Value.Type() == attribute.STRING && isCallerAttribute(kv.Key) {
+			values[string(kv.Key)] = kv.Value.AsString()
 		}
 	}
 	return values
-}
-
-func (r *retrievalCaller) freeze(parent sdktrace.ReadOnlySpan) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.final != nil {
-		return
-	}
-	r.final = &retrievalValues{provider: FallbackModelProvider}
-	attrs := parent.Attributes()
-	r.final.provider = getStringAttribute(attrs, AttrGenAISystem, FallbackModelProvider)
-	r.final.edits = r.changedAttributes(attrs)
-}
-
-func (r *retrievalCaller) edits(parent sdktrace.ReadOnlySpan) map[string]string {
-	if r.initial == nil || parent == nil {
-		return nil
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.final != nil {
-		return r.final.edits
-	}
-	return r.changedAttributes(parent.Attributes())
 }
 
 func (r *retrievalCaller) changedAttributes(attrs []attribute.KeyValue) map[string]string {
@@ -235,7 +210,7 @@ func (r *retrievalCaller) changedAttributes(attrs []attribute.KeyValue) map[stri
 	return current
 }
 
-func resolveSpanCaller(ctx context.Context, parent sdktrace.ReadOnlySpan, knowledgeOp string) spanCaller {
+func resolveSpanCaller(ctx context.Context, parent sdktrace.ReadWriteSpan, knowledgeOp string) spanCaller {
 	sessionID := FallbackSessionID
 	userID := FallbackUserID
 	appName := FallbackAppName
@@ -288,8 +263,8 @@ func resolveSpanCaller(ctx context.Context, parent sdktrace.ReadOnlySpan, knowle
 			// The client inherits known fields first. A nested retrieval uses
 			// its parent's original values only as a last resort.
 			inherit = knowledgeOp == vikingSpan
-			if inherit {
-				edits = saved.edits(parent)
+			if inherit && saved.initial != nil && parent != nil {
+				edits = saved.changedAttributes(parentAttributes(ctx, parent))
 			}
 			attrs = []attribute.KeyValue{
 				attribute.String(AttrGenAISessionID, saved.sessionID),
@@ -299,7 +274,7 @@ func resolveSpanCaller(ctx context.Context, parent sdktrace.ReadOnlySpan, knowle
 				attribute.String(AttrGenAIAgentName, saved.agentName),
 			}
 		} else if parent != nil {
-			attrs = parent.Attributes()
+			attrs = parentAttributes(ctx, parent)
 			inherit = knowledgeOp == vikingSpan && parent.Name() == retrievalSpan &&
 				parent.InstrumentationScope().Name == InstrumentationName
 		}

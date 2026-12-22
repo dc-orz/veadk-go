@@ -81,9 +81,12 @@ missing fields from the calling ADK context or context keys.
 
 Finish edits before starting clients or ending the retrieval. A synchronous
 `OnStart` processor registered after the VeADK processor can make these edits.
-VeADK coordinates its own reads and retrieval finalization. External code
-that accesses live span attributes concurrently must provide its own
-synchronization.
+VeADK coordinates child starts with the end of a retrieval or Viking client
+span, including when the same live span is attached to another context.
+Pass the returned context to preserve the Viking caller information and
+the final parent attributes. Attaching only an already ended span to a new
+context does not recover that snapshot. External code that accesses live
+span attributes concurrently must provide its own synchronization.
 
 SDK truncation can make the old and new values look identical. The client
 cannot detect that change from span attributes. Later edits cannot update

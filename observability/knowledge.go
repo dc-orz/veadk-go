@@ -52,7 +52,7 @@ type knowledgeOperation struct {
 	span      trace.Span
 	histogram metric.Float64Histogram
 	labels    []attribute.KeyValue
-	retrieval *retrievalCaller
+	access    *knowledgeSpanAccess
 }
 
 // Keep third-party instrumentation failures out of the search path. The
@@ -62,7 +62,7 @@ func guardKnowledgeTelemetry(fn func()) {
 	fn()
 }
 
-func startKnowledge(ctx context.Context, name string, labels, spanAttrs []attribute.KeyValue) (context.Context, *knowledgeOperation) {
+func startKnowledge(ctx context.Context, name string, labels, spanAttrs []attribute.KeyValue, start *retrievalStart) (context.Context, *knowledgeOperation) {
 	if sdkDisabled() {
 		return ctx, nil
 	}
@@ -84,13 +84,30 @@ func startKnowledge(ctx context.Context, name string, labels, spanAttrs []attrib
 	})
 	guardKnowledgeTelemetry(func() {
 		parent := trace.SpanContextFromContext(ctx)
-		next, span := tp.Tracer(InstrumentationName).Start(ctx, name, trace.WithSpanKind(kind), trace.WithAttributes(op.labels...), trace.WithAttributes(spanAttrs...), trace.WithTimestamp(op.start))
+		// Keep the parent available through sampling, synchronous processors
+		// and the caller fallback for dropped spans, even on a fresh context.
+		if parent.IsValid() {
+			defer retainKnowledgeParent(parentKey(parent)).release()
+		}
+		original := ctx
+		startCtx := ctx
+		if start != nil {
+			startCtx = start.wrap(ctx)
+		}
+		next, span := tp.Tracer(InstrumentationName).Start(startCtx, name, trace.WithSpanKind(kind), trace.WithAttributes(op.labels...), trace.WithAttributes(spanAttrs...), trace.WithTimestamp(op.start))
 		// A dropped span still has a distinct, valid ID. A no-op tracer may
 		// simply return the parent, which we must never modify or end.
 		sc := span.SpanContext()
 		if next != nil && sc.IsValid() && !sc.Equal(parent) {
 			op.span = span
 			ctx = next
+			if _, ok := span.(sdktrace.ReadWriteSpan); ok && span.IsRecording() {
+				op.access = &knowledgeSpanAccess{key: parentKey(sc)}
+				ctx = context.WithValue(ctx, op.access.key, op.access)
+			}
+			if start != nil {
+				ctx = start.bind(original, ctx, span)
+			}
 		}
 	})
 	return ctx, op
@@ -149,13 +166,13 @@ func (op *knowledgeOperation) finish(ctx context.Context, err error, panicked bo
 		guardKnowledgeTelemetry(func() { op.histogram.Record(ctx, end.Sub(op.start).Seconds(), metric.WithAttributes(op.labels...)) })
 	}
 	if op.span != nil {
-		if op.retrieval != nil {
+		if op.access != nil {
+			parent := retainKnowledgeParent(op.access.key)
+			defer parent.release()
 			// Stop live reads before SetAttributes or End can reuse the SDK
 			// backing array. Never hold the retrieval lock across callbacks.
 			guardKnowledgeTelemetry(func() {
-				if span, ok := op.span.(sdktrace.ReadOnlySpan); ok {
-					op.retrieval.freeze(span)
-				}
+				op.access.final.Store(parent.snapshot(op.span.(sdktrace.ReadWriteSpan), true))
 			})
 		}
 		guardKnowledgeTelemetry(func() {
@@ -177,7 +194,6 @@ func (op *knowledgeOperation) finish(ctx context.Context, err error, panicked bo
 // function with pointers to the named results so errors and panics propagate.
 func StartKnowledgeRetrieval(ctx context.Context, backend, query string, topK int) (context.Context, func(*[]ktypes.KnowledgeEntry, *error)) {
 	var start *retrievalStart
-	startCtx := ctx
 	var attrs []attribute.KeyValue
 	if topK > 0 {
 		attrs = append(attrs, attribute.Int("gen_ai.retrieval.top_k", topK))
@@ -185,27 +201,8 @@ func StartKnowledgeRetrieval(ctx context.Context, backend, query string, topK in
 	if backend == ktypes.VikingBackend {
 		attrs = append(attrs, attribute.String("gen_ai.provider.name", ModelProviderVolcengine))
 		start = &retrievalStart{}
-		startCtx = start.wrap(ctx)
 	}
-	next, op := startKnowledge(startCtx, retrievalSpan, []attribute.KeyValue{attribute.String("veadk.knowledge.backend", backend)}, attrs)
-	if op == nil || op.span == nil {
-		next = ctx
-	} else if start != nil {
-		guardKnowledgeTelemetry(func() {
-			// Dropped spans and providers without our processor have no
-			// OnStart snapshot. Resolve the original ADK context in that case.
-			start.once.Do(func() {
-				parent, _ := trace.SpanFromContext(ctx).(sdktrace.ReadOnlySpan)
-				start.saved = &retrievalCaller{spanCaller: resolveSpanCaller(ctx, parent, retrievalSpan)}
-				if span, ok := op.span.(sdktrace.ReadOnlySpan); ok && op.span.IsRecording() {
-					start.saved.initial = visibleCallerAttributes(span.Attributes())
-				}
-			})
-			sc := op.span.SpanContext()
-			op.retrieval = start.saved
-			next = context.WithValue(next, retrievalCallerKey{sc.TraceID(), sc.SpanID()}, start.saved)
-		})
-	}
+	next, op := startKnowledge(ctx, retrievalSpan, []attribute.KeyValue{attribute.String("veadk.knowledge.backend", backend)}, attrs, start)
 	return next, func(entries *[]ktypes.KnowledgeEntry, err *error) {
 		p := recover()
 		op.finish(next, *err, p != nil, func(span trace.Span) {
@@ -231,7 +228,7 @@ func StartVikingKnowledgeSearch(ctx context.Context, collection, query string, l
 		attribute.String("gen_ai.knowledge.collection", collection),
 		attribute.String("instrumentation_source", "veadk"),
 	}
-	ctx, op := startKnowledge(ctx, vikingSpan, labels, nil)
+	ctx, op := startKnowledge(ctx, vikingSpan, labels, nil, nil)
 	return ctx, func(err error, panicked bool, preview func(int) []map[string]any) {
 		op.finish(ctx, err, panicked, func(span trace.Span) {
 			if !captureSpanContent() {
