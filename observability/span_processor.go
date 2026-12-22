@@ -163,24 +163,22 @@ func resolveSpanCaller(ctx context.Context, parent sdktrace.ReadOnlySpan, knowle
 	if knowledgeOp != "" {
 		var attrs []attribute.KeyValue
 		inherit := false
-		if parent != nil {
+		sc := trace.SpanContextFromContext(ctx)
+		if saved, ok := ctx.Value(retrievalCallerKey{sc.TraceID(), sc.SpanID()}).(spanCaller); ok {
+			// The client inherits known fields first. A nested retrieval uses
+			// its parent's original values only as a last resort.
+			inherit = knowledgeOp == vikingSpan
+			attrs = []attribute.KeyValue{
+				attribute.String(AttrGenAISessionID, saved.sessionID),
+				attribute.String(AttrGenAIUserID, saved.userID),
+				attribute.String(AttrGenAIAppName, saved.appName),
+				attribute.String(AttrGenAIInvocationID, saved.invocationID),
+				attribute.String(AttrGenAIAgentName, saved.agentName),
+			}
+		} else if parent != nil {
 			attrs = parent.Attributes()
 			inherit = knowledgeOp == vikingSpan && parent.Name() == retrievalSpan &&
 				parent.InstrumentationScope().Name == InstrumentationName
-		} else if knowledgeOp == vikingSpan {
-			// A dropped retrieval may know only part of the caller. Apply the
-			// same per-field precedence as for a recorded direct parent.
-			sc := trace.SpanContextFromContext(ctx)
-			if saved, ok := ctx.Value(retrievalCallerKey{sc.TraceID(), sc.SpanID()}).(spanCaller); ok {
-				inherit = true
-				attrs = []attribute.KeyValue{
-					attribute.String(AttrGenAISessionID, saved.sessionID),
-					attribute.String(AttrGenAIUserID, saved.userID),
-					attribute.String(AttrGenAIAppName, saved.appName),
-					attribute.String(AttrGenAIInvocationID, saved.invocationID),
-					attribute.String(AttrGenAIAgentName, saved.agentName),
-				}
-			}
 		}
 		// Starting the retrieval wraps the ADK context and hides its methods.
 		// The client must inherit the resolved caller before trying stale context keys.

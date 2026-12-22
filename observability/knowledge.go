@@ -176,14 +176,12 @@ func StartKnowledgeRetrieval(ctx context.Context, backend, query string, topK in
 	next, op := startKnowledge(ctx, retrievalSpan, []attribute.KeyValue{attribute.String("veadk.knowledge.backend", backend)}, attrs)
 	if backend == ktypes.VikingBackend && op != nil && op.span != nil {
 		guardKnowledgeTelemetry(func() {
-			if !op.span.IsRecording() {
-				// Dropped retrievals have no OnStart attributes. Resolve the original
-				// ADK caller for a sampled client directly under this retrieval only.
-				parent, _ := trace.SpanFromContext(ctx).(sdktrace.ReadOnlySpan)
-				sc := op.span.SpanContext()
-				caller := resolveSpanCaller(ctx, parent, retrievalSpan)
-				next = context.WithValue(next, retrievalCallerKey{sc.TraceID(), sc.SpanID()}, caller)
-			}
+			// Span attributes may be truncated or missing entirely after sampling.
+			// Keep the original caller scoped to this retrieval's direct children.
+			parent, _ := trace.SpanFromContext(ctx).(sdktrace.ReadOnlySpan)
+			sc := op.span.SpanContext()
+			caller := resolveSpanCaller(ctx, parent, retrievalSpan)
+			next = context.WithValue(next, retrievalCallerKey{sc.TraceID(), sc.SpanID()}, caller)
 		})
 	}
 	return next, func(entries *[]ktypes.KnowledgeEntry, err *error) {

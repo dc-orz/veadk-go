@@ -67,10 +67,15 @@ type searchSignals struct {
 
 func collectSearch(t *testing.T, sampler sdktrace.Sampler, opts ...sdkmetric.Option) searchSignals {
 	t.Helper()
+	return collectSearchWithSpanLimit(t, sampler, "-1", opts...)
+}
+
+func collectSearchWithSpanLimit(t *testing.T, sampler sdktrace.Sampler, limit string, opts ...sdkmetric.Option) searchSignals {
+	t.Helper()
 	t.Setenv("OTEL_SDK_DISABLED", "false")
 	t.Setenv("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", "")
 	t.Setenv("OBSERVABILITY_OPENTELEMETRY_TRACE_CONTENT", "true")
-	t.Setenv("OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT", "-1")
+	t.Setenv("OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT", limit)
 	t.Setenv("OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT", "-1")
 	t.Setenv("OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT", "128")
 	s := searchSignals{tracetest.NewSpanRecorder(), sdkmetric.NewManualReader()}
@@ -349,8 +354,17 @@ func TestVikingClientAfterDroppedRetrieval(t *testing.T) {
 	assert.Equal(t, uint64(1), durations[retrievalDuration].Count)
 }
 
+func TestSampledRetrievalCallerOnlyAppliesToDirectChild(t *testing.T) {
+	checkRetrievalCallerScope(t, sdktrace.AlwaysSample())
+}
+
 func TestDroppedRetrievalCallerOnlyAppliesToDirectChild(t *testing.T) {
-	s := collectSearch(t, &dropRetrievalSampler{Sampler: sdktrace.AlwaysSample()})
+	checkRetrievalCallerScope(t, &dropRetrievalSampler{Sampler: sdktrace.AlwaysSample()})
+}
+
+func checkRetrievalCallerScope(t *testing.T, sampler sdktrace.Sampler) {
+	t.Helper()
+	s := collectSearchWithSpanLimit(t, sampler, "8")
 	client := offlineVikingClient(t, emptySearch)
 	ctx, finish := observability.StartKnowledgeRetrieval(currentKnowledgeCaller(t), ktypes.VikingBackend, "query", 1)
 	var hits []ktypes.KnowledgeEntry
@@ -363,26 +377,34 @@ func TestDroppedRetrievalCallerOnlyAppliesToDirectChild(t *testing.T) {
 		retrieval.WithTraceID(trace.TraceID{1}),
 	} {
 		other := trace.ContextWithSpanContext(ctx, parent)
-		other = context.WithValue(other, observability.ContextKeySessionID, "different-session")
+		other = context.WithValue(other, observability.ContextKeySessionID, "other")
 		_, err = client.SearchKnowledgeWithContext(other, "query", 1, false, 0, nil)
 		require.NoError(t, err)
 		require.Len(t, s.Ended(), i+1)
 		assert.True(t, parent.Equal(s.Ended()[i].Parent()))
-		assert.Equal(t, "different-session", searchAttrs(s.Ended()[i])[observability.AttrGenAISessionID])
+		assert.Equal(t, "other", searchAttrs(s.Ended()[i])[observability.AttrGenAISessionID])
 	}
 }
 
 func TestVikingClientCallerFallbackPerField(t *testing.T) {
 	for _, tc := range []struct {
-		name      string
-		sampler   sdktrace.Sampler
-		wantSpans int
+		name, limit string
+		sampler     sdktrace.Sampler
+		wantSpans   int
 	}{
-		{"sampled", sdktrace.AlwaysSample(), 4},
-		{"dropped", &dropRetrievalSampler{Sampler: sdktrace.AlwaysSample()}, 2},
+		{"sampled", "-1", sdktrace.AlwaysSample(), 4},
+		{"dropped", "-1", &dropRetrievalSampler{Sampler: sdktrace.AlwaysSample()}, 2},
+		{"sampled_limit_8", "8", sdktrace.AlwaysSample(), 4},
+		{"dropped_limit_8", "8", &dropRetrievalSampler{Sampler: sdktrace.AlwaysSample()}, 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			s := collectSearch(t, tc.sampler)
+			s := collectSearchWithSpanLimit(t, tc.sampler, tc.limit)
+			displayed := func(value string) string {
+				if tc.limit == "8" && len(value) > 8 {
+					return value[:8]
+				}
+				return value
+			}
 			client := offlineVikingClient(t, emptySearch)
 			search := func(ctx context.Context) map[string]any {
 				t.Helper()
@@ -404,27 +426,33 @@ func TestVikingClientCallerFallbackPerField(t *testing.T) {
 			// The outer retrieval starts without any identity. A nested retrieval
 			// knows two fields and leaves the rest for the client's ADK context.
 			outer, finishOuter := observability.StartKnowledgeRetrieval(t.Context(), ktypes.VikingBackend, "outer", 1)
-			partial := context.WithValue(outer, observability.ContextKeySessionID, "inner-session")
-			partial = context.WithValue(partial, observability.ContextKeyUserID, "inner-user")
+			partial := context.WithValue(outer, observability.ContextKeySessionID, "inner")
+			// This real ID and the missing user placeholder look identical at limit 8.
+			partial = context.WithValue(partial, observability.ContextKeyUserID, "<unknown-real-user")
 			partial = context.WithValue(partial, observability.ContextKeyAgentName, observability.FallbackAgentName)
 			inner, finishInner := observability.StartKnowledgeRetrieval(partial, ktypes.VikingBackend, "inner", 1)
 			inner = context.WithValue(inner, observability.ContextKeyAppName, "stale-app")
 			caller := &knowledgeCaller{agent.NewStrictContextMock(inner)}
 			attrs := search(caller)
-			assert.Equal(t, "inner-session", attrs[observability.AttrGenAISessionID])
-			assert.Equal(t, "inner-user", attrs[observability.AttrGenAIUserID])
+			assert.Equal(t, "inner", attrs[observability.AttrGenAISessionID])
+			assert.Equal(t, displayed("<unknown-real-user"), attrs[observability.AttrGenAIUserID])
 			assert.Equal(t, caller.AgentName(), attrs[observability.AttrGenAIAgentName])
 			assert.Equal(t, caller.AppName(), attrs[observability.AttrGenAIAppName])
-			assert.Equal(t, caller.InvocationID(), attrs[observability.AttrGenAIInvocationID])
+			assert.Equal(t, displayed(caller.InvocationID()), attrs[observability.AttrGenAIInvocationID])
 			var hits []ktypes.KnowledgeEntry
 			var err error
 			finishInner(&hits, &err)
 
-			attrs = search(context.WithValue(outer, observability.ContextKeySessionID, "late-session"))
-			assert.Equal(t, "late-session", attrs[observability.AttrGenAISessionID])
-			assert.Equal(t, observability.FallbackUserID, attrs[observability.AttrGenAIUserID])
+			attrs = search(context.WithValue(outer, observability.ContextKeySessionID, "s1"))
+			assert.Equal(t, "s1", attrs[observability.AttrGenAISessionID])
+			assert.Equal(t, "s1", attrs[observability.AttrSessionID])
+			assert.Equal(t, displayed(observability.FallbackUserID), attrs[observability.AttrGenAIUserID])
 			finishOuter(&hits, &err)
-			assert.Len(t, s.Ended(), tc.wantSpans)
+			require.Len(t, s.Ended(), tc.wantSpans)
+			if tc.wantSpans == 4 {
+				parentAttrs := searchAttrs(s.Ended()[3])
+				assert.Equal(t, displayed(observability.FallbackSessionID), parentAttrs[observability.AttrGenAISessionID])
+			}
 			durations := s.durations(t)
 			assert.Equal(t, uint64(2), durations[clientDuration].Count)
 			assert.Equal(t, uint64(2), durations[retrievalDuration].Count)
