@@ -202,6 +202,9 @@ func (o *OpenSearchKnowledgeBackend) SearchWithContext(ctx context.Context, quer
 	ctx, finish := observability.StartKnowledgeRetrieval(ctx, ktypes.OpensearchBackend, query, topK)
 	defer finish(&entries, &err)
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if strings.TrimSpace(query) == "" {
 		return []ktypes.KnowledgeEntry{}, nil
 	}

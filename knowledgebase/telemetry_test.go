@@ -676,6 +676,54 @@ func TestConcurrentNestedSearchScopes(t *testing.T) {
 	assert.Equal(t, uint64(16), durations[retrievalDuration].Count)
 }
 
+func TestOpenSearchBlankQuery(t *testing.T) {
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	expired, stop := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+	defer stop()
+	for _, tc := range []struct {
+		name string
+		ctx  context.Context
+		err  error
+		kind string
+	}{
+		{"canceled", canceled, context.Canceled, "Canceled"},
+		{"expired", expired, context.DeadlineExceeded, "DeadlineExceeded"},
+		{"active", t.Context(), nil, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := collectSearch(t, sdktrace.AlwaysSample())
+			// A blank search must never touch the nil embedder or HTTP client.
+			kb, err := NewKnowledgeBase(&opensearch_knowledge_backend.OpenSearchKnowledgeBackend{})
+			require.NoError(t, err)
+			hits, err := kb.Search(tc.ctx, " \t\n")
+			assert.ErrorIs(t, err, tc.err)
+			require.Len(t, s.Ended(), 1)
+			span := s.Ended()[0]
+			assert.Equal(t, "retrieval", span.Name())
+			attrs := searchAttrs(span)
+			dp := s.durations(t)[retrievalDuration]
+			assert.Equal(t, uint64(1), dp.Count)
+			kind, hasError := dp.Attributes.Value("error.type")
+			if tc.err == nil {
+				assert.Equal(t, []ktypes.KnowledgeEntry{}, hits)
+				assert.NotEqual(t, codes.Error, span.Status().Code)
+				assert.NotContains(t, attrs, "error.type")
+				assert.Equal(t, int64(0), attrs["veadk.retrieval.result_count"])
+				assert.False(t, hasError)
+				return
+			}
+			assert.Nil(t, hits)
+			assert.Equal(t, codes.Error, span.Status().Code)
+			assert.Equal(t, tc.kind, attrs["error.type"])
+			assert.NotContains(t, attrs, "veadk.retrieval.result_count")
+			assert.NotContains(t, attrs, "gen_ai.retrieval.query.text")
+			assert.NotContains(t, attrs, "gen_ai.retrieval.documents")
+			assert.Equal(t, tc.kind, kind.AsString())
+		})
+	}
+}
+
 func TestBlankSearchNeedsNoServiceConfiguration(t *testing.T) {
 	for _, backend := range []any{&redis_knowledge_backend.RedisKnowledgeBackend{}, &opensearch_knowledge_backend.OpenSearchKnowledgeBackend{}} {
 		s := collectSearch(t, sdktrace.AlwaysSample())
