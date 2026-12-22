@@ -479,6 +479,96 @@ func TestVikingClientRetrievalIdentityEdits(t *testing.T) {
 	}
 }
 
+func TestVikingClientClearedParentUser(t *testing.T) {
+	for _, limit := range []string{"-1", "8"} {
+		for _, tc := range []struct {
+			name, edit, want string
+			reattach, adk    bool
+		}{
+			{"original", "", "", false, false},
+			{"original_adk", "", "", false, true},
+			{"reattached", "", "", true, false},
+			{"reattached_adk", "", "", true, true},
+			{"reattached_anon", "anon", "anon", true, true},
+		} {
+			t.Run(limit+"/"+tc.name, func(t *testing.T) {
+				s := collectSearchWithSpanLimit(t, sdktrace.AlwaysSample(), limit)
+				base := context.WithValue(t.Context(), observability.ContextKeyUserID, "U")
+				ctx, finish := observability.StartKnowledgeRetrieval(base, ktypes.VikingBackend, "query", 1)
+				parent := trace.SpanFromContext(ctx)
+				require.True(t, parent.IsRecording())
+				parent.SetAttributes(attribute.String(observability.AttrGenAIUserID, tc.edit),
+					attribute.String(observability.AttrUserID, tc.edit))
+				if tc.reattach {
+					ctx = trace.ContextWithSpan(base, parent)
+				}
+				if tc.adk {
+					ctx = &knowledgeCaller{agent.NewStrictContextMock(ctx)}
+				}
+
+				clientCtx, end := observability.StartVikingKnowledgeSearch(ctx, "collection", "query", 1)
+				end(nil, false, func(int) []map[string]any { return nil })
+				var hits []ktypes.KnowledgeEntry
+				var err error
+				finish(&hits, &err)
+				spans := s.Ended()
+				require.Len(t, spans, 2)
+				require.Equal(t, trace.SpanKindClient, spans[0].SpanKind())
+				require.True(t, parent.SpanContext().Equal(spans[0].Parent()))
+				for _, span := range spans {
+					attrs := searchAttrs(span)
+					for _, key := range []string{observability.AttrGenAIUserID, observability.AttrUserID} {
+						assert.Equal(t, tc.want, attrs[key], "%s %s", span.Name(), key)
+					}
+				}
+				assert.Zero(t, baggage.FromContext(clientCtx).Len())
+				counts := s.durations(t)
+				assert.Equal(t, uint64(1), counts[retrievalDuration].Count)
+				assert.Equal(t, uint64(1), counts[clientDuration].Count)
+			})
+		}
+	}
+}
+
+func TestVikingClientEmptyUserScope(t *testing.T) {
+	s := collectSearch(t, sdktrace.AlwaysSample())
+	client := offlineVikingClient(t, emptySearch)
+	check := func(ctx context.Context, want string) {
+		t.Helper()
+		ctx = context.WithValue(ctx, observability.ContextKeyUserID, "child")
+		_, err := client.SearchKnowledgeWithContext(ctx, "query", 1, false, 0, nil)
+		require.NoError(t, err)
+		spans := s.Ended()
+		span := spans[len(spans)-1]
+		require.True(t, trace.SpanContextFromContext(ctx).Equal(span.Parent()))
+		assert.Equal(t, want, searchAttrs(span)[observability.AttrGenAIUserID])
+		assert.Equal(t, want, searchAttrs(span)[observability.AttrUserID])
+	}
+
+	// A different provider, without VeADK's processor, creates a real
+	// recording parent with neither user attribute present.
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSampler(sdktrace.AlwaysSample()))
+	defer func() { require.NoError(t, tp.Shutdown(context.Background())) }()
+	unmarked, end := tp.Tracer(observability.InstrumentationName).Start(t.Context(), "retrieval")
+	check(unmarked, "child")
+	end.End()
+
+	base := context.WithValue(t.Context(), observability.ContextKeyUserID, "U")
+	ctx, finish := observability.StartKnowledgeRetrieval(base, ktypes.VikingBackend, "query", 1)
+	parent := trace.SpanFromContext(ctx)
+	parent.SetAttributes(attribute.String(observability.AttrGenAIUserID, ""),
+		attribute.String(observability.AttrUserID, ""))
+	other, middle := tp.Tracer("other").Start(ctx, "middle")
+	check(other, "child")
+	middle.End()
+	var hits []ktypes.KnowledgeEntry
+	var err error
+	finish(&hits, &err)
+	check(ctx, "")
+	// A new context attached only after End has no caller snapshot.
+	check(trace.ContextWithSpan(t.Context(), parent), "child")
+}
+
 func TestVikingClientNestedRetrievalEdits(t *testing.T) {
 	s := collectSearchWithSpanLimit(t, sdktrace.AlwaysSample(), "8")
 	client := offlineVikingClient(t, emptySearch)

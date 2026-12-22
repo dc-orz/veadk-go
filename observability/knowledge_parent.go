@@ -80,8 +80,9 @@ func (p *knowledgeParent) release() {
 	}
 }
 
-// Attributes returns a slice the SDK deduplicates in place, even on a
-// subsequent read. Copy only fields used for inheritance while protected.
+// Freeze the fields used for inheritance before VeADK finishes the span.
+// Ordinary SDK parents can End independently of this lock. SDK v1.46+
+// protects the slice returned by Attributes with copy-on-write.
 func (p *knowledgeParent) snapshot(span sdktrace.ReadWriteSpan, freeze bool) *parentSnapshot {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -92,15 +93,13 @@ func (p *knowledgeParent) snapshot(span sdktrace.ReadWriteSpan, freeze bool) *pa
 	if freeze {
 		p.final = values
 	}
-	// An ended span without a retained snapshot may share its attribute
-	// array with exporters. Even Attributes itself can write to that array.
-	if !span.IsRecording() {
-		return values
-	}
+	// An ended parent still supplies the model provider for tool metrics.
+	// Only a retained snapshot may supply caller identity after End.
+	recording := span.IsRecording()
 	attrs := span.Attributes()
 	values.attrs = make([]attribute.KeyValue, 0, min(len(attrs), 13))
 	for _, kv := range attrs {
-		if kv.Value.Type() == attribute.STRING && (kv.Key == AttrGenAISystem || isCallerAttribute(kv.Key)) {
+		if kv.Value.Type() == attribute.STRING && (kv.Key == AttrGenAISystem || (recording && isCallerAttribute(kv.Key))) {
 			values.attrs = append(values.attrs, kv)
 		}
 	}

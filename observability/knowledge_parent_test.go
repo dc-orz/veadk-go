@@ -66,7 +66,7 @@ func TestKnowledgeParentLifetime(t *testing.T) {
 			attrs := parentAttributes(ctx, parent)
 			require.Equal(t, "anon", getStringAttribute(attrs, AttrGenAIUserID, ""))
 			require.Empty(t, getStringAttribute(attrs, "unrelated", ""))
-			require.Empty(t, parentAttributes(detached, parent))
+			require.Equal(t, []attribute.KeyValue{attribute.String(AttrGenAISystem, FallbackModelProvider)}, parentAttributes(detached, parent))
 			require.False(t, active())
 		})
 	}

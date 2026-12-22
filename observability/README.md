@@ -52,6 +52,12 @@ VeADK Go implements the following span attribute categories as documented in [Py
 - `gen_ai.tool.input` / `cozeloop.input` / `gen_ai.input` - Tool input
 - `gen_ai.tool.output` / `cozeloop.output` / `gen_ai.output` - Tool output
 
+For `execute_tool`, a non-empty `ContextKeyModelProvider` takes precedence.
+Otherwise the tool inherits `gen_ai.system` from its direct SDK parent, even
+after the parent ends. If neither supplies a value, the tool uses
+`<unknown_model_provider>`. Both `gen_ai.client.operation.duration` and
+`apmplus_span_latency` group by the provider on the tool span.
+
 ### Workflow Span Attributes
 - `gen_ai.span.kind` - "workflow"
 - `gen_ai.operation.name` - "invocation"
@@ -83,9 +89,12 @@ Finish edits before starting clients or ending the retrieval. A synchronous
 `OnStart` processor registered after the VeADK processor can make these edits.
 VeADK coordinates child starts with the end of a retrieval or Viking client
 span, including when the same live span is attached to another context.
-Pass the returned context to preserve the Viking caller information and
-the final parent attributes. Attaching only an already ended span to a new
-context does not recover that snapshot. External code that accesses live
+When you reattach a recording retrieval span, an empty identity string
+still suppresses fallback to the caller's identity. A missing field can
+still inherit a value. Pass the returned context to preserve the Viking
+caller information and final identity snapshot after the retrieval ends.
+Attaching only an already ended span to a new context does not recover
+that snapshot. External code that accesses live
 span attributes concurrently must provide its own synchronization.
 
 SDK truncation can make the old and new values look identical. The client

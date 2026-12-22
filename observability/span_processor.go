@@ -2,6 +2,7 @@ package observability
 
 import (
 	"context"
+	"maps"
 	"strings"
 	"sync"
 
@@ -189,7 +190,7 @@ func isCallerAttribute(key attribute.Key) bool {
 	return false
 }
 
-// Copy just the identity strings. The SDK can reuse the Attributes slice.
+// Keep only the visible identity strings, including empty values.
 func visibleCallerAttributes(attrs []attribute.KeyValue) map[string]string {
 	values := make(map[string]string, 12)
 	for _, kv := range attrs {
@@ -277,6 +278,12 @@ func resolveSpanCaller(ctx context.Context, parent sdktrace.ReadWriteSpan, knowl
 			attrs = parentAttributes(ctx, parent)
 			inherit = knowledgeOp == vikingSpan && parent.Name() == retrievalSpan &&
 				parent.InstrumentationScope().Name == InstrumentationName
+			if inherit {
+				// A reattached parent has no initial values to compare. An
+				// explicitly empty alias still suppresses caller fallback.
+				edits = visibleCallerAttributes(attrs)
+				maps.DeleteFunc(edits, func(_ string, value string) bool { return value != "" })
+			}
 		}
 		// Starting the retrieval wraps the ADK context and hides its methods.
 		// The client must inherit the resolved caller before trying stale context keys.

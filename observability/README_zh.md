@@ -52,6 +52,11 @@ VeADK Go 实现了以下 Span 属性类别，详见 [Python ADK Span 属性文�
 - `gen_ai.tool.input` / `cozeloop.input` / `gen_ai.input` - 工具输入
 - `gen_ai.tool.output` / `cozeloop.output` / `gen_ai.output` - 工具输出
 
+`execute_tool` 优先使用非空的 `ContextKeyModelProvider`。未设置或值为空时，
+工具继承直接父级 SDK Span 的 `gen_ai.system`，即使父级已经结束。
+两者都没有提供值时，工具使用 `<unknown_model_provider>`。
+`gen_ai.client.operation.duration` 和 `apmplus_span_latency` 都按工具 Span 上的提供方分组。
+
 ### Workflow Span 属性
 - `gen_ai.span.kind` - "workflow"
 - `gen_ai.operation.name` - "invocation"
@@ -77,9 +82,11 @@ Viking 客户端 Span 启动时会逐字段检查直接父级 VeADK `retrieval` 
 
 请在启动客户端或结束检索前完成改写。可以在 VeADK 处理器之后注册同步 `OnStart`
 处理器来改写身份。VeADK 会协调子调用启动与检索或 Viking 客户端 Span 的收尾，
-包括把同一个尚未结束的 Span 挂到其他上下文的情况。请传递原方法返回的上下文，
-以保留 Viking 调用方信息和父级属性的最终快照。仅将已结束的 Span 挂到新上下文
-无法恢复该快照。外部代码若并发访问尚未结束的 Span 属性，需要自行同步。
+包括把同一个尚未结束的 Span 挂到其他上下文的情况。将仍在记录的检索 Span 挂到新上下文时，
+已清空的身份字段仍保留空字符串，缺失的字段可以回退到调用方身份。
+请传递原方法返回的上下文，以便在检索结束后保留 Viking 调用方信息和最终身份快照。
+仅将已结束的 Span 挂到新上下文无法恢复该快照。外部代码若并发访问
+尚未结束的 Span 属性，需要自行同步。
 
 如果 SDK 截断后新旧值显示相同，客户端无法仅凭 Span 属性识别这次改写。
 后续改写也不会追溯更新已启动的客户端 Span。为保护调用方身份，请在导出时统一脱敏
