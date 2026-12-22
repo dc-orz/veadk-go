@@ -13,6 +13,8 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/volcengine/veadk-go/v2/integrations/ve_viking"
 	"github.com/volcengine/veadk-go/v2/integrations/ve_viking/viking_knowledge"
+	"github.com/volcengine/veadk-go/v2/knowledgebase/backend/viking_knowledge_backend"
+	"go.opentelemetry.io/otel/codes"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 )
 
@@ -75,6 +77,64 @@ func TestVikingSearchResponseSuffix(t *testing.T) {
 			require.NoError(t, err)
 			require.Len(t, legacy.Data.ResultList, 1)
 			assert.Equal(t, "fixture", legacy.Data.ResultList[0].Content)
+
+			kb := signedSearch(t, func(*http.Request) (*http.Response, error) {
+				return reply(http.StatusOK, validVikingHit+tc.suffix)
+			})
+			hits, err := kb.Search(t.Context(), "query")
+			if tc.valid {
+				require.NoError(t, err)
+				require.Len(t, hits, 1)
+				assert.Equal(t, "fixture", hits[0].Content)
+			} else {
+				assert.ErrorIs(t, err, viking_knowledge_backend.ErrVikingKnowledgeBaseSearch)
+				assert.Nil(t, hits)
+			}
+		})
+	}
+}
+
+func TestLegacyVikingBackendResponse(t *testing.T) {
+	for _, tc := range []struct {
+		name, body string
+		wantError  bool
+	}{
+		{"second root", validVikingHit + "\n{}", false},
+		{"garbage", validVikingHit + " trailing", false},
+		{"whitespace", validVikingHit + " \t\r\n", false},
+		{"invalid first value", `{"code":}` + validVikingHit, true},
+		{"missing data", `{"code":0}` + validVikingHit, true},
+		{"business error", `{"code":42}` + validVikingHit, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := collectSearch(t, sdktrace.AlwaysSample())
+			requests := 0
+			kb := signedSearch(t, func(*http.Request) (*http.Response, error) {
+				requests++
+				return reply(http.StatusOK, tc.body)
+			})
+			var legacy legacySearcher = kb.Backend
+			hits, err := legacy.Search("query")
+			require.Equal(t, 1, requests)
+			if tc.wantError {
+				require.ErrorIs(t, err, viking_knowledge_backend.ErrVikingKnowledgeBaseSearch)
+				require.Nil(t, hits)
+			} else {
+				require.NoError(t, err)
+				require.Len(t, hits, 1)
+				assert.Equal(t, "fixture", hits[0].Content)
+			}
+
+			require.Len(t, s.Ended(), 2)
+			client, retrieval := s.Ended()[0], s.Ended()[1]
+			assert.False(t, retrieval.Parent().IsValid())
+			assert.Equal(t, retrieval.SpanContext().SpanID(), client.Parent().SpanID())
+			for _, span := range s.Ended() {
+				assert.Equal(t, tc.wantError, span.Status().Code == codes.Error)
+			}
+			durations := s.durations(t)
+			assert.Equal(t, uint64(1), durations[clientDuration].Count)
+			assert.Equal(t, uint64(1), durations[retrievalDuration].Count)
 		})
 	}
 }

@@ -26,6 +26,7 @@ import (
 	"github.com/volcengine/veadk-go/v2/integrations/ve_tos"
 	"github.com/volcengine/veadk-go/v2/integrations/ve_viking"
 	"github.com/volcengine/veadk-go/v2/integrations/ve_viking/viking_knowledge"
+	"github.com/volcengine/veadk-go/v2/internal/vikingsearch"
 	_interface "github.com/volcengine/veadk-go/v2/knowledgebase/interface"
 	"github.com/volcengine/veadk-go/v2/knowledgebase/ktypes"
 	"github.com/volcengine/veadk-go/v2/log"
@@ -128,19 +129,27 @@ func NewVikingKnowledgeBackend(cfg *Config) (_interface.KnowledgeBackend, error)
 	}, nil
 }
 
-// Search records retrieval telemetry with a background context.
+// Search records retrieval telemetry with a background context and reads
+// only the first JSON value, as in the original backend.
 //
 // Deprecated: Use SearchWithContext to propagate the caller's trace and cancellation.
 func (v *VikingKnowledgeBackend) Search(query string, opts ...map[string]any) ([]ktypes.KnowledgeEntry, error) {
-	return v.SearchWithContext(context.Background(), query, opts...)
+	return v.search(context.Background(), query, true, opts...)
 }
 
 // SearchWithContext preserves the calling span and cancellation.
-func (v *VikingKnowledgeBackend) SearchWithContext(ctx context.Context, query string, opts ...map[string]any) (entries []ktypes.KnowledgeEntry, err error) {
+func (v *VikingKnowledgeBackend) SearchWithContext(ctx context.Context, query string, opts ...map[string]any) ([]ktypes.KnowledgeEntry, error) {
+	return v.search(ctx, query, false, opts...)
+}
+
+func (v *VikingKnowledgeBackend) search(ctx context.Context, query string, legacy bool, opts ...map[string]any) (entries []ktypes.KnowledgeEntry, err error) {
 	topK := utils.ExtractOptsValueWithDefault[int32]("topK", v.config.TopK, opts...)
 	ctx, finish := observability.StartKnowledgeRetrieval(ctx, ktypes.VikingBackend, query, int(topK))
 	defer finish(&entries, &err)
 
+	if legacy {
+		ctx = vikingsearch.LegacyBackendContext{Context: ctx}
+	}
 	chunks, err := v.viking.SearchKnowledgeWithContext(ctx,
 		query,
 		topK,

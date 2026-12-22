@@ -27,6 +27,7 @@ import (
 
 	"github.com/volcengine/veadk-go/v2/integrations/ve_sign"
 	"github.com/volcengine/veadk-go/v2/integrations/ve_viking"
+	"github.com/volcengine/veadk-go/v2/internal/vikingsearch"
 	"github.com/volcengine/veadk-go/v2/observability"
 )
 
@@ -318,7 +319,11 @@ func (c *Client) SearchKnowledgeWithContext(ctx context.Context, query string, t
 	return c.searchKnowledge(ctx, query, topK, rerank, chunkDiffusionCount, metadata, false)
 }
 
-func (c *Client) searchKnowledge(ctx context.Context, query string, topK int32, rerank bool, chunkDiffusionCount int32, metadata map[string]any, legacy bool) (result *SearchResult, err error) {
+func (c *Client) searchKnowledge(ctx context.Context, query string, topK int32, rerank bool, chunkDiffusionCount int32, metadata map[string]any, legacyClient bool) (result *SearchResult, err error) {
+	backendCtx, legacyBackend := ctx.(vikingsearch.LegacyBackendContext)
+	if legacyBackend {
+		ctx = backendCtx.Context
+	}
 	collection := c.Index
 	if collection == "" {
 		collection = "<unknown_collection>"
@@ -352,9 +357,9 @@ func (c *Client) searchKnowledge(ctx context.Context, query string, topK int32, 
 	if err != nil {
 		return nil, err
 	}
-	// The shared decoder reads only the first value. The context-aware
-	// API allows only JSON whitespace after it.
-	if !legacy && !json.Valid(respBody) {
+	// Both legacy APIs read just the first value. Only the legacy client
+	// returns raw results without enforcing their shape below.
+	if !legacyClient && !legacyBackend && !json.Valid(respBody) {
 		return nil, errors.New("invalid Viking search response JSON")
 	}
 	result, err = decodeSearchResult(respBody)
@@ -363,7 +368,7 @@ func (c *Client) searchKnowledge(ctx context.Context, query string, topK int32, 
 	}
 	if result != nil && result.Code != ve_viking.VikingKnowledgeBaseSuccessCode {
 		responseError = observability.ErrVikingBusiness
-	} else if responseError = result.Validate(); responseError != nil && !legacy {
+	} else if responseError = result.Validate(); responseError != nil && !legacyClient {
 		return nil, responseError
 	}
 	return result, nil
