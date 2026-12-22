@@ -356,15 +356,80 @@ func TestDroppedRetrievalCallerOnlyAppliesToDirectChild(t *testing.T) {
 	var hits []ktypes.KnowledgeEntry
 	var err error
 	defer finish(&hits, &err)
-	// Keep the context values but switch to an unrelated non-recording parent.
-	parent := trace.SpanContextFromContext(ctx).WithSpanID(trace.SpanID{1})
-	ctx = trace.ContextWithSpanContext(ctx, parent)
-	ctx = context.WithValue(ctx, observability.ContextKeySessionID, "different-session")
-	_, err = client.SearchKnowledgeWithContext(ctx, "query", 1, false, 0, nil)
-	require.NoError(t, err)
-	require.Len(t, s.Ended(), 1)
-	assert.Equal(t, parent.SpanID(), s.Ended()[0].Parent().SpanID())
-	assert.Equal(t, "different-session", searchAttrs(s.Ended()[0])[observability.AttrGenAISessionID])
+	// Matching just one ID must not inherit the saved retrieval caller.
+	retrieval := trace.SpanContextFromContext(ctx)
+	for i, parent := range []trace.SpanContext{
+		retrieval.WithSpanID(trace.SpanID{1}),
+		retrieval.WithTraceID(trace.TraceID{1}),
+	} {
+		other := trace.ContextWithSpanContext(ctx, parent)
+		other = context.WithValue(other, observability.ContextKeySessionID, "different-session")
+		_, err = client.SearchKnowledgeWithContext(other, "query", 1, false, 0, nil)
+		require.NoError(t, err)
+		require.Len(t, s.Ended(), i+1)
+		assert.True(t, parent.Equal(s.Ended()[i].Parent()))
+		assert.Equal(t, "different-session", searchAttrs(s.Ended()[i])[observability.AttrGenAISessionID])
+	}
+}
+
+func TestVikingClientCallerFallbackPerField(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		sampler   sdktrace.Sampler
+		wantSpans int
+	}{
+		{"sampled", sdktrace.AlwaysSample(), 4},
+		{"dropped", &dropRetrievalSampler{Sampler: sdktrace.AlwaysSample()}, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := collectSearch(t, tc.sampler)
+			client := offlineVikingClient(t, emptySearch)
+			search := func(ctx context.Context) map[string]any {
+				t.Helper()
+				parent := trace.SpanContextFromContext(ctx)
+				require.True(t, parent.IsValid())
+				assert.Zero(t, baggage.FromContext(ctx).Len())
+				_, err := client.SearchKnowledgeWithContext(ctx, "query", 1, false, 0, nil)
+				require.NoError(t, err)
+				spans := s.Ended()
+				require.NotEmpty(t, spans)
+				span := spans[len(spans)-1]
+				require.Equal(t, "knowledge_search_knowledge", span.Name())
+				assert.True(t, span.SpanContext().IsSampled())
+				assert.True(t, parent.Equal(span.Parent()))
+				assert.Equal(t, parent.TraceID(), span.SpanContext().TraceID())
+				return searchAttrs(span)
+			}
+
+			// The outer retrieval starts without any identity. A nested retrieval
+			// knows two fields and leaves the rest for the client's ADK context.
+			outer, finishOuter := observability.StartKnowledgeRetrieval(t.Context(), ktypes.VikingBackend, "outer", 1)
+			partial := context.WithValue(outer, observability.ContextKeySessionID, "inner-session")
+			partial = context.WithValue(partial, observability.ContextKeyUserID, "inner-user")
+			partial = context.WithValue(partial, observability.ContextKeyAgentName, observability.FallbackAgentName)
+			inner, finishInner := observability.StartKnowledgeRetrieval(partial, ktypes.VikingBackend, "inner", 1)
+			inner = context.WithValue(inner, observability.ContextKeyAppName, "stale-app")
+			caller := &knowledgeCaller{agent.NewStrictContextMock(inner)}
+			attrs := search(caller)
+			assert.Equal(t, "inner-session", attrs[observability.AttrGenAISessionID])
+			assert.Equal(t, "inner-user", attrs[observability.AttrGenAIUserID])
+			assert.Equal(t, caller.AgentName(), attrs[observability.AttrGenAIAgentName])
+			assert.Equal(t, caller.AppName(), attrs[observability.AttrGenAIAppName])
+			assert.Equal(t, caller.InvocationID(), attrs[observability.AttrGenAIInvocationID])
+			var hits []ktypes.KnowledgeEntry
+			var err error
+			finishInner(&hits, &err)
+
+			attrs = search(context.WithValue(outer, observability.ContextKeySessionID, "late-session"))
+			assert.Equal(t, "late-session", attrs[observability.AttrGenAISessionID])
+			assert.Equal(t, observability.FallbackUserID, attrs[observability.AttrGenAIUserID])
+			finishOuter(&hits, &err)
+			assert.Len(t, s.Ended(), tc.wantSpans)
+			durations := s.durations(t)
+			assert.Equal(t, uint64(2), durations[clientDuration].Count)
+			assert.Equal(t, uint64(2), durations[retrievalDuration].Count)
+		})
+	}
 }
 
 func TestVikingClientRetainsRetrievalCaller(t *testing.T) {

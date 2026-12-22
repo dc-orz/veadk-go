@@ -116,12 +116,6 @@ type retrievalCallerKey struct {
 }
 
 func resolveSpanCaller(ctx context.Context, parent sdktrace.ReadOnlySpan, knowledgeOp string) spanCaller {
-	if knowledgeOp == vikingSpan && parent == nil {
-		sc := trace.SpanContextFromContext(ctx)
-		if saved, ok := ctx.Value(retrievalCallerKey{sc.TraceID(), sc.SpanID()}).(spanCaller); ok {
-			return saved
-		}
-	}
 	sessionID := FallbackSessionID
 	userID := FallbackUserID
 	appName := FallbackAppName
@@ -168,13 +162,28 @@ func resolveSpanCaller(ctx context.Context, parent sdktrace.ReadOnlySpan, knowle
 
 	if knowledgeOp != "" {
 		var attrs []attribute.KeyValue
+		inherit := false
 		if parent != nil {
 			attrs = parent.Attributes()
+			inherit = knowledgeOp == vikingSpan && parent.Name() == retrievalSpan &&
+				parent.InstrumentationScope().Name == InstrumentationName
+		} else if knowledgeOp == vikingSpan {
+			// A dropped retrieval may know only part of the caller. Apply the
+			// same per-field precedence as for a recorded direct parent.
+			sc := trace.SpanContextFromContext(ctx)
+			if saved, ok := ctx.Value(retrievalCallerKey{sc.TraceID(), sc.SpanID()}).(spanCaller); ok {
+				inherit = true
+				attrs = []attribute.KeyValue{
+					attribute.String(AttrGenAISessionID, saved.sessionID),
+					attribute.String(AttrGenAIUserID, saved.userID),
+					attribute.String(AttrGenAIAppName, saved.appName),
+					attribute.String(AttrGenAIInvocationID, saved.invocationID),
+					attribute.String(AttrGenAIAgentName, saved.agentName),
+				}
+			}
 		}
 		// Starting the retrieval wraps the ADK context and hides its methods.
 		// The client must inherit the resolved caller before trying stale context keys.
-		inherit := knowledgeOp == vikingSpan && parent != nil &&
-			parent.Name() == retrievalSpan && parent.InstrumentationScope().Name == InstrumentationName
 		identity := func(key contextKey, attr, caller, fallback string) string {
 			parentValue := getStringAttribute(attrs, attr, fallback)
 			if inherit && parentValue != fallback {
