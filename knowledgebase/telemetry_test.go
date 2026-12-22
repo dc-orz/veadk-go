@@ -370,6 +370,7 @@ func checkRetrievalCallerScope(t *testing.T, sampler sdktrace.Sampler) {
 	var hits []ktypes.KnowledgeEntry
 	var err error
 	defer finish(&hits, &err)
+	trace.SpanFromContext(ctx).SetAttributes(attribute.String(observability.AttrGenAISessionID, "changed"))
 	// Matching just one ID must not inherit the saved retrieval caller.
 	retrieval := trace.SpanContextFromContext(ctx)
 	for i, parent := range []trace.SpanContext{
@@ -384,6 +385,150 @@ func checkRetrievalCallerScope(t *testing.T, sampler sdktrace.Sampler) {
 		assert.True(t, parent.Equal(s.Ended()[i].Parent()))
 		assert.Equal(t, "other", searchAttrs(s.Ended()[i])[observability.AttrGenAISessionID])
 	}
+}
+
+func TestVikingClientRetrievalIdentityEdits(t *testing.T) {
+	for _, tc := range []struct {
+		name, limit string
+		sampler     sdktrace.Sampler
+		recorded    bool
+	}{
+		{"sampled", "-1", sdktrace.AlwaysSample(), true},
+		{"sampled_limit_8", "8", sdktrace.AlwaysSample(), true},
+		{"dropped_limit_8", "8", &dropRetrievalSampler{Sampler: sdktrace.AlwaysSample()}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := collectSearchWithSpanLimit(t, tc.sampler, tc.limit)
+			client := offlineVikingClient(t, emptySearch)
+			ctx := context.WithValue(t.Context(), observability.ContextKeyUserID, "original-user")
+			ctx = context.WithValue(ctx, observability.ContextKeyAgentName, "agent")
+			ctx = context.WithValue(ctx, observability.ContextKeyInvocationID, "private")
+			ctx, finish := observability.StartKnowledgeRetrieval(ctx, ktypes.VikingBackend, "query", 1)
+			parent := trace.SpanFromContext(ctx)
+			require.Equal(t, tc.recorded, parent.IsRecording())
+			caller := &knowledgeCaller{agent.NewStrictContextMock(ctx)}
+			search := func() {
+				t.Helper()
+				_, err := client.SearchKnowledgeWithContext(caller, "query", 1, false, 0, nil)
+				require.NoError(t, err)
+			}
+			search()
+			parent.SetAttributes(
+				attribute.String(observability.AttrGenAIUserID, "anon"),
+				attribute.String(observability.AttrUserID, "anon"),
+				attribute.String(observability.AttrGenAISessionID, "s2"),
+				attribute.String(observability.AttrAgentNameDot, "masked"),
+				attribute.String(observability.AttrGenAIInvocationID, observability.FallbackInvocationID),
+				// At limit 8 this is indistinguishable from the starting placeholder.
+				attribute.String(observability.AttrGenAIAppName, "<unknown-new-app>"),
+			)
+			search()
+			var hits []ktypes.KnowledgeEntry
+			var err error
+			finish(&hits, &err)
+
+			spans := s.Ended()
+			require.GreaterOrEqual(t, len(spans), 2)
+			for _, span := range spans[:2] {
+				require.Equal(t, "knowledge_search_knowledge", span.Name())
+				assert.True(t, parent.SpanContext().Equal(span.Parent()))
+			}
+			before, after := searchAttrs(spans[0]), searchAttrs(spans[1])
+			original := "original-user"
+			if tc.limit == "8" {
+				original = "original"
+			}
+			assert.Equal(t, original, before[observability.AttrGenAIUserID])
+			assert.Equal(t, original, before[observability.AttrUserID])
+			assert.Equal(t, caller.AppName(), before[observability.AttrGenAIAppName])
+			if tc.recorded {
+				require.Len(t, spans, 3)
+				for _, key := range []string{observability.AttrGenAIUserID, observability.AttrUserID} {
+					assert.Equal(t, "anon", searchAttrs(spans[2])[key])
+					assert.Equal(t, "anon", after[key])
+				}
+				assert.Equal(t, "s2", after[observability.AttrGenAISessionID])
+				assert.Equal(t, "s2", after[observability.AttrSessionID])
+				assert.Equal(t, "masked", after[observability.AttrGenAIAgentName])
+				assert.Equal(t, "masked", after[observability.AttrAgentNameDot])
+				if tc.limit == "8" {
+					assert.Equal(t, caller.AppName(), after[observability.AttrGenAIAppName])
+					assert.Equal(t, "<unknown", after[observability.AttrGenAIInvocationID])
+				} else {
+					assert.Equal(t, "<unknown-new-app>", after[observability.AttrGenAIAppName])
+					assert.Equal(t, observability.FallbackInvocationID, after[observability.AttrGenAIInvocationID])
+				}
+			} else {
+				require.Len(t, spans, 2)
+				assert.Equal(t, before, after)
+			}
+			assert.Zero(t, baggage.FromContext(caller).Len())
+			durations := s.durations(t)
+			assert.Equal(t, uint64(2), durations[clientDuration].Count)
+			assert.Equal(t, uint64(1), durations[retrievalDuration].Count)
+		})
+	}
+}
+
+func TestVikingClientNestedRetrievalEdits(t *testing.T) {
+	s := collectSearchWithSpanLimit(t, sdktrace.AlwaysSample(), "8")
+	client := offlineVikingClient(t, emptySearch)
+	outer, finishOuter := observability.StartKnowledgeRetrieval(currentKnowledgeCaller(t), ktypes.VikingBackend, "outer", 1)
+	trace.SpanFromContext(outer).SetAttributes(attribute.String(observability.AttrGenAIUserID, "outer"))
+	inner, finishInner := observability.StartKnowledgeRetrieval(outer, ktypes.VikingBackend, "inner", 1)
+	trace.SpanFromContext(inner).SetAttributes(attribute.String(observability.AttrUserID, "inner"))
+	var hits []ktypes.KnowledgeEntry
+	_, err := client.SearchKnowledgeWithContext(inner, "query", 1, false, 0, nil)
+	finishInner(&hits, &err)
+	require.NoError(t, err)
+	_, err = client.SearchKnowledgeWithContext(outer, "query", 1, false, 0, nil)
+	finishOuter(&hits, &err)
+	require.NoError(t, err)
+	spans := s.Ended()
+	require.Len(t, spans, 4)
+	assert.True(t, spans[1].SpanContext().Equal(spans[0].Parent()))
+	assert.True(t, spans[3].SpanContext().Equal(spans[2].Parent()))
+	assert.Equal(t, "inner", searchAttrs(spans[0])[observability.AttrGenAIUserID])
+	assert.Equal(t, "outer", searchAttrs(spans[2])[observability.AttrUserID])
+}
+
+func TestConcurrentVikingClientsShareEditedParent(t *testing.T) {
+	s := collectSearch(t, sdktrace.AlwaysSample())
+	client := offlineVikingClient(t, emptySearch)
+	ctx, finish := observability.StartKnowledgeRetrieval(currentKnowledgeCaller(t), ktypes.VikingBackend, "query", 1)
+	parent := trace.SpanFromContext(ctx)
+	parent.SetAttributes(attribute.String(observability.AttrGenAIUserID, "anon"), attribute.String(observability.AttrSessionID, ""))
+	var group sync.WaitGroup
+	for range 8 {
+		group.Go(func() {
+			_, err := client.SearchKnowledgeWithContext(ctx, "query", 1, false, 0, nil)
+			assert.NoError(t, err)
+		})
+		group.Go(func() {
+			_, end := observability.StartKnowledgeRetrieval(ctx, ktypes.VikingBackend, "nested", 1)
+			var hits []ktypes.KnowledgeEntry
+			var err error
+			end(&hits, &err)
+		})
+	}
+	group.Wait()
+	var hits []ktypes.KnowledgeEntry
+	var err error
+	finish(&hits, &err)
+	spans := s.Ended()
+	require.Len(t, spans, 17)
+	clients := 0
+	for _, span := range spans {
+		if span.SpanKind() != trace.SpanKindClient {
+			continue
+		}
+		clients++
+		assert.True(t, parent.SpanContext().Equal(span.Parent()))
+		attrs := searchAttrs(span)
+		assert.Equal(t, "anon", attrs[observability.AttrUserID])
+		assert.Equal(t, "", attrs[observability.AttrGenAISessionID])
+	}
+	assert.Equal(t, 8, clients)
 }
 
 func TestVikingClientCallerFallbackPerField(t *testing.T) {

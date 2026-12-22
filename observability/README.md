@@ -71,7 +71,19 @@ sorting. Redis applies the caller deadline to socket I/O and discards late
 results. Cancellation without a deadline may still wait for I/O to finish.
 Derived contexts such as `context.WithTimeout` keep caller identifiers
 when those values are available on the context or its active parent span.
-A Viking client span prefers identifiers resolved by its direct VeADK retrieval parent.
+
+When a Viking client span starts, it checks each identity field on its direct
+VeADK `retrieval` parent. A visible change since retrieval started takes
+precedence, including a value such as `anon`. Update all aliases together
+(for example, `gen_ai.user.id` and `user.id`). For unchanged fields or a
+dropped parent, the client keeps known values from retrieval start and fills
+missing fields from the calling ADK context or context keys.
+
+SDK truncation can make the old and new values look identical. The client
+cannot detect that change from span attributes. Later edits cannot update
+client spans that have already started. To protect caller identities, redact
+all aliases on both `retrieval` and `knowledge_search_knowledge` spans in
+your export pipeline.
 
 The deprecated `kb.Backend.Search(query, opts...)` remains available. Built-in
 backends still record retrieval telemetry, including the client operation for

@@ -68,7 +68,16 @@ VeADK Go 实现了以下 Span 属性类别，详见 [Python ADK Span 属性文�
 后端的具体类型也提供 `SearchWithContext`。本地检索会在扫描前、评分期间和排序前后检查取消状态。
 Redis 的网络读写遵循调用方的截止时间，并丢弃迟到的结果。如果只取消而未设置截止时间，可能仍需等待网络读写结束。
 使用 `context.WithTimeout` 等方式派生上下文时，可从上下文中的值或当前父 Span 继承调用方标识。
-Viking 客户端 Span 优先继承 VeADK 检索父 Span 已解析的调用方标识，仅限直接父级。
+
+Viking 客户端 Span 启动时会逐字段检查直接父级 VeADK `retrieval` Span 上的调用方标识。
+与检索启动时相比，可见值有变化的字段优先采用新值，包括 `anon` 等匿名值。
+请同时更新同一字段的所有别名（例如 `gen_ai.user.id` 和 `user.id`）。
+字段未变化或父 Span 被采样器丢弃时，客户端沿用检索启动时的已知值，
+缺失字段从调用方的 ADK 上下文或上下文键中补齐。
+
+如果 SDK 截断后新旧值显示相同，客户端无法仅凭 Span 属性识别这次改写。
+后续改写也不会追溯更新已启动的客户端 Span。为保护调用方身份，请在导出时统一脱敏
+`retrieval` 和 `knowledge_search_knowledge` 两层 Span 上的全部身份字段及其别名。
 
 `kb.Backend.Search(query, opts...)` 已标记为弃用，仍可调用。内置后端仍会记录检索遥测，
 Viking 请求也会记录客户端遥测。旧方法会另起一条链路，无法继承调用方的取消信号。

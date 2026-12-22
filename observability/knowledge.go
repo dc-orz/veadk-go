@@ -176,12 +176,15 @@ func StartKnowledgeRetrieval(ctx context.Context, backend, query string, topK in
 	next, op := startKnowledge(ctx, retrievalSpan, []attribute.KeyValue{attribute.String("veadk.knowledge.backend", backend)}, attrs)
 	if backend == ktypes.VikingBackend && op != nil && op.span != nil {
 		guardKnowledgeTelemetry(func() {
-			// Span attributes may be truncated or missing entirely after sampling.
-			// Keep the original caller scoped to this retrieval's direct children.
+			// Keep the resolved caller separate from what the SDK actually
+			// recorded. A length limit can make distinct identities look alike.
 			parent, _ := trace.SpanFromContext(ctx).(sdktrace.ReadOnlySpan)
 			sc := op.span.SpanContext()
-			caller := resolveSpanCaller(ctx, parent, retrievalSpan)
-			next = context.WithValue(next, retrievalCallerKey{sc.TraceID(), sc.SpanID()}, caller)
+			saved := &retrievalCaller{spanCaller: resolveSpanCaller(ctx, parent, retrievalSpan)}
+			if span, ok := op.span.(sdktrace.ReadOnlySpan); ok && op.span.IsRecording() {
+				saved.initial = visibleCallerAttributes(span)
+			}
+			next = context.WithValue(next, retrievalCallerKey{sc.TraceID(), sc.SpanID()}, saved)
 		})
 	}
 	return next, func(entries *[]ktypes.KnowledgeEntry, err *error) {

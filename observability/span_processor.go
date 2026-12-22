@@ -3,6 +3,7 @@ package observability
 import (
 	"context"
 	"strings"
+	"sync"
 
 	"go.opentelemetry.io/otel/attribute"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
@@ -72,7 +73,7 @@ func (p *veadkSpanProcessor) setCommonAttributes(ctx context.Context, span sdktr
 	} else if value, ok := ctx.Value(ContextKeyModelProvider).(string); ok && value != "" {
 		provider = value
 	} else if parent != nil {
-		provider = getStringAttribute(parent.Attributes(), AttrGenAISystem, FallbackModelProvider)
+		provider = parentModelProvider(ctx, parent)
 	}
 
 	if knowledgeName && !knowledge {
@@ -113,6 +114,59 @@ type spanCaller struct {
 type retrievalCallerKey struct {
 	traceID trace.TraceID
 	spanID  trace.SpanID
+}
+
+type retrievalCaller struct {
+	spanCaller
+	initial map[string]string
+	// SDK Attributes deduplicates in place. Serialize reads by sibling
+	// clients and nested retrievals until the values have been copied.
+	mu sync.Mutex
+}
+
+func retrievalCallerFromContext(ctx context.Context) *retrievalCaller {
+	sc := trace.SpanContextFromContext(ctx)
+	saved, _ := ctx.Value(retrievalCallerKey{sc.TraceID(), sc.SpanID()}).(*retrievalCaller)
+	return saved
+}
+
+func parentModelProvider(ctx context.Context, parent sdktrace.ReadOnlySpan) string {
+	if saved := retrievalCallerFromContext(ctx); saved != nil {
+		saved.mu.Lock()
+		defer saved.mu.Unlock()
+	}
+	return getStringAttribute(parent.Attributes(), AttrGenAISystem, FallbackModelProvider)
+}
+
+// Copy just the identity strings. The SDK can reuse the Attributes slice.
+func visibleCallerAttributes(span sdktrace.ReadOnlySpan) map[string]string {
+	values := make(map[string]string, 12)
+	for _, kv := range span.Attributes() {
+		switch kv.Key {
+		case AttrGenAISessionID, AttrSessionID, AttrGenAIUserID, AttrUserID,
+			AttrGenAIAppName, AttrAppNameUnderline, AttrAppNameDot,
+			AttrGenAIInvocationID, AttrInvocationID, AttrGenAIAgentName, AttrAgentName, AttrAgentNameDot:
+			if kv.Value.Type() == attribute.STRING {
+				values[string(kv.Key)] = kv.Value.AsString()
+			}
+		}
+	}
+	return values
+}
+
+func (r *retrievalCaller) edits(parent sdktrace.ReadOnlySpan) map[string]string {
+	if r.initial == nil || parent == nil {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	current := visibleCallerAttributes(parent)
+	for key, value := range current {
+		if initial, ok := r.initial[key]; ok && initial == value {
+			delete(current, key)
+		}
+	}
+	return current
 }
 
 func resolveSpanCaller(ctx context.Context, parent sdktrace.ReadOnlySpan, knowledgeOp string) spanCaller {
@@ -162,12 +216,15 @@ func resolveSpanCaller(ctx context.Context, parent sdktrace.ReadOnlySpan, knowle
 
 	if knowledgeOp != "" {
 		var attrs []attribute.KeyValue
+		var edits map[string]string
 		inherit := false
-		sc := trace.SpanContextFromContext(ctx)
-		if saved, ok := ctx.Value(retrievalCallerKey{sc.TraceID(), sc.SpanID()}).(spanCaller); ok {
+		if saved := retrievalCallerFromContext(ctx); saved != nil {
 			// The client inherits known fields first. A nested retrieval uses
 			// its parent's original values only as a last resort.
 			inherit = knowledgeOp == vikingSpan
+			if inherit {
+				edits = saved.edits(parent)
+			}
 			attrs = []attribute.KeyValue{
 				attribute.String(AttrGenAISessionID, saved.sessionID),
 				attribute.String(AttrGenAIUserID, saved.userID),
@@ -182,8 +239,14 @@ func resolveSpanCaller(ctx context.Context, parent sdktrace.ReadOnlySpan, knowle
 		}
 		// Starting the retrieval wraps the ADK context and hides its methods.
 		// The client must inherit the resolved caller before trying stale context keys.
-		identity := func(key contextKey, attr, caller, fallback string) string {
-			parentValue := getStringAttribute(attrs, attr, fallback)
+		identity := func(key contextKey, caller, fallback string, keys ...string) string {
+			// An explicit redaction can itself be empty or a placeholder.
+			for _, attr := range keys {
+				if value, ok := edits[attr]; ok {
+					return value
+				}
+			}
+			parentValue := getStringAttribute(attrs, keys[0], fallback)
 			if inherit && parentValue != fallback {
 				return parentValue
 			}
@@ -195,11 +258,11 @@ func resolveSpanCaller(ctx context.Context, parent sdktrace.ReadOnlySpan, knowle
 			}
 			return parentValue
 		}
-		sessionID = identity(ContextKeySessionID, AttrGenAISessionID, sessionID, FallbackSessionID)
-		userID = identity(ContextKeyUserID, AttrGenAIUserID, userID, FallbackUserID)
-		appName = identity(ContextKeyAppName, AttrGenAIAppName, appName, FallbackAppName)
-		invocationID = identity(ContextKeyInvocationID, AttrGenAIInvocationID, invocationID, FallbackInvocationID)
-		agentName = identity(ContextKeyAgentName, AttrGenAIAgentName, agentName, FallbackAgentName)
+		sessionID = identity(ContextKeySessionID, sessionID, FallbackSessionID, AttrGenAISessionID, AttrSessionID)
+		userID = identity(ContextKeyUserID, userID, FallbackUserID, AttrGenAIUserID, AttrUserID)
+		appName = identity(ContextKeyAppName, appName, FallbackAppName, AttrGenAIAppName, AttrAppNameUnderline, AttrAppNameDot)
+		invocationID = identity(ContextKeyInvocationID, invocationID, FallbackInvocationID, AttrGenAIInvocationID, AttrInvocationID)
+		agentName = identity(ContextKeyAgentName, agentName, FallbackAgentName, AttrGenAIAgentName, AttrAgentName, AttrAgentNameDot)
 	}
 
 	return spanCaller{sessionID, userID, appName, invocationID, agentName}
