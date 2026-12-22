@@ -105,6 +105,44 @@ func (p *veadkSpanProcessor) setCommonAttributes(ctx context.Context, span sdktr
 		attribute.String(AttrAgentName, caller.agentName),
 		attribute.String(AttrAgentNameDot, caller.agentName),
 	)
+	if start, ok := ctx.(interface{ retrievalStartState() *retrievalStart }); ok && operation == retrievalSpan {
+		// Capture SDK truncation now, before the next synchronous processor
+		// can redact the retrieval's attributes.
+		state := start.retrievalStartState()
+		state.once.Do(func() {
+			state.saved = &retrievalCaller{spanCaller: caller, initial: visibleCallerAttributes(span.Attributes())}
+		})
+	}
+}
+
+// Only the retrieval's own Start receives this context directly. The SDK
+// wraps it when it attaches the new span to the returned context.
+type retrievalStart struct {
+	once  sync.Once
+	saved *retrievalCaller
+}
+
+func (s *retrievalStart) retrievalStartState() *retrievalStart { return s }
+
+// Preserve ADK interfaces for the sampler and other processors too.
+func (s *retrievalStart) wrap(ctx context.Context) context.Context {
+	switch c := ctx.(type) {
+	case agent.Context:
+		return struct {
+			agent.Context
+			*retrievalStart
+		}{c, s}
+	case agent.InvocationContext:
+		return struct {
+			agent.InvocationContext
+			*retrievalStart
+		}{c, s}
+	default:
+		return struct {
+			context.Context
+			*retrievalStart
+		}{ctx, s}
+	}
 }
 
 type spanCaller struct {
@@ -119,9 +157,15 @@ type retrievalCallerKey struct {
 type retrievalCaller struct {
 	spanCaller
 	initial map[string]string
-	// SDK Attributes deduplicates in place. Serialize reads by sibling
-	// clients and nested retrievals until the values have been copied.
-	mu sync.Mutex
+	// SDK Attributes deduplicates in place. Serialize live reads and the
+	// transition to the detached values used while and after ending.
+	mu    sync.Mutex
+	final *retrievalValues
+}
+
+type retrievalValues struct {
+	provider string
+	edits    map[string]string
 }
 
 func retrievalCallerFromContext(ctx context.Context) *retrievalCaller {
@@ -134,14 +178,17 @@ func parentModelProvider(ctx context.Context, parent sdktrace.ReadOnlySpan) stri
 	if saved := retrievalCallerFromContext(ctx); saved != nil {
 		saved.mu.Lock()
 		defer saved.mu.Unlock()
+		if saved.final != nil {
+			return saved.final.provider
+		}
 	}
 	return getStringAttribute(parent.Attributes(), AttrGenAISystem, FallbackModelProvider)
 }
 
 // Copy just the identity strings. The SDK can reuse the Attributes slice.
-func visibleCallerAttributes(span sdktrace.ReadOnlySpan) map[string]string {
+func visibleCallerAttributes(attrs []attribute.KeyValue) map[string]string {
 	values := make(map[string]string, 12)
-	for _, kv := range span.Attributes() {
+	for _, kv := range attrs {
 		switch kv.Key {
 		case AttrGenAISessionID, AttrSessionID, AttrGenAIUserID, AttrUserID,
 			AttrGenAIAppName, AttrAppNameUnderline, AttrAppNameDot,
@@ -154,13 +201,32 @@ func visibleCallerAttributes(span sdktrace.ReadOnlySpan) map[string]string {
 	return values
 }
 
+func (r *retrievalCaller) freeze(parent sdktrace.ReadOnlySpan) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.final != nil {
+		return
+	}
+	r.final = &retrievalValues{provider: FallbackModelProvider}
+	attrs := parent.Attributes()
+	r.final.provider = getStringAttribute(attrs, AttrGenAISystem, FallbackModelProvider)
+	r.final.edits = r.changedAttributes(attrs)
+}
+
 func (r *retrievalCaller) edits(parent sdktrace.ReadOnlySpan) map[string]string {
 	if r.initial == nil || parent == nil {
 		return nil
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	current := visibleCallerAttributes(parent)
+	if r.final != nil {
+		return r.final.edits
+	}
+	return r.changedAttributes(parent.Attributes())
+}
+
+func (r *retrievalCaller) changedAttributes(attrs []attribute.KeyValue) map[string]string {
+	current := visibleCallerAttributes(attrs)
 	for key, value := range current {
 		if initial, ok := r.initial[key]; ok && initial == value {
 			delete(current, key)

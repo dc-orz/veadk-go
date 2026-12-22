@@ -79,6 +79,12 @@ precedence, including a value such as `anon`. Update all aliases together
 dropped parent, the client keeps known values from retrieval start and fills
 missing fields from the calling ADK context or context keys.
 
+Finish edits before starting clients or ending the retrieval. A synchronous
+`OnStart` processor registered after the VeADK processor can make these edits.
+VeADK coordinates its own reads and retrieval finalization. External code
+that accesses live span attributes concurrently must provide its own
+synchronization.
+
 SDK truncation can make the old and new values look identical. The client
 cannot detect that change from span attributes. Later edits cannot update
 client spans that have already started. To protect caller identities, redact

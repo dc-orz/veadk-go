@@ -72,6 +72,11 @@ func collectSearch(t *testing.T, sampler sdktrace.Sampler, opts ...sdkmetric.Opt
 
 func collectSearchWithSpanLimit(t *testing.T, sampler sdktrace.Sampler, limit string, opts ...sdkmetric.Option) searchSignals {
 	t.Helper()
+	return collectSearchWithProcessor(t, sampler, limit, nil, opts...)
+}
+
+func collectSearchWithProcessor(t *testing.T, sampler sdktrace.Sampler, limit string, processor sdktrace.SpanProcessor, opts ...sdkmetric.Option) searchSignals {
+	t.Helper()
 	t.Setenv("OTEL_SDK_DISABLED", "false")
 	t.Setenv("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", "")
 	t.Setenv("OBSERVABILITY_OPENTELEMETRY_TRACE_CONTENT", "true")
@@ -80,7 +85,11 @@ func collectSearchWithSpanLimit(t *testing.T, sampler sdktrace.Sampler, limit st
 	t.Setenv("OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT", "128")
 	s := searchSignals{tracetest.NewSpanRecorder(), sdkmetric.NewManualReader()}
 	previousTP, previousMP := otel.GetTracerProvider(), otel.GetMeterProvider()
-	tp := sdktrace.NewTracerProvider(sdktrace.WithSampler(sampler), sdktrace.WithSpanProcessor(observability.NewVeADKSpanProcessor()), sdktrace.WithSpanProcessor(s.SpanRecorder))
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSampler(sampler), sdktrace.WithSpanProcessor(observability.NewVeADKSpanProcessor()))
+	if processor != nil {
+		tp.RegisterSpanProcessor(processor)
+	}
+	tp.RegisterSpanProcessor(s.SpanRecorder)
 	mp := sdkmetric.NewMeterProvider(append(opts, sdkmetric.WithReader(s.reader))...)
 	otel.SetTracerProvider(tp)
 	otel.SetMeterProvider(mp)
