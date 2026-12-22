@@ -25,6 +25,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
@@ -96,10 +97,11 @@ func NewRedisKnowledgeBackend(cfg *Config) (_interface.KnowledgeBackend, error) 
 	}
 
 	client := redis.NewClient(&redis.Options{
-		Addr:     fmt.Sprintf("%s:%d", cfg.Host, cfg.Port),
-		Username: cfg.Username,
-		Password: cfg.Password,
-		DB:       cfg.DB,
+		Addr:                  fmt.Sprintf("%s:%d", cfg.Host, cfg.Port),
+		Username:              cfg.Username,
+		Password:              cfg.Password,
+		DB:                    cfg.DB,
+		ContextTimeoutEnabled: true,
 	})
 
 	return &RedisKnowledgeBackend{
@@ -187,6 +189,10 @@ func (r *RedisKnowledgeBackend) SearchWithContext(ctx context.Context, query str
 	ctx, finish := observability.StartKnowledgeRetrieval(ctx, ktypes.RedisBackend, query, topK)
 	defer finish(&entries, &err)
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
 	if strings.TrimSpace(query) == "" {
 		return []ktypes.KnowledgeEntry{}, nil
 	}
@@ -206,6 +212,9 @@ func (r *RedisKnowledgeBackend) SearchWithContext(ctx context.Context, query str
 		return nil, err
 	}
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	queryVector := float32SliceToBytes(resp.Embeddings[0])
 	cmd := r.do(ctx,
 		"FT.SEARCH", r.config.Index,
@@ -215,6 +224,9 @@ func (r *RedisKnowledgeBackend) SearchWithContext(ctx context.Context, query str
 		"RETURN", "2", "content", "score",
 		"DIALECT", "2",
 	)
+	if err := searchContextError(ctx); err != nil {
+		return nil, fmt.Errorf("%w: search redis: %w", ErrRedisKnowledgeBackend, err)
+	}
 	if err := cmd.Err(); err != nil {
 		if isRedisIndexMissing(err) {
 			return []ktypes.KnowledgeEntry{}, nil
@@ -227,7 +239,23 @@ func (r *RedisKnowledgeBackend) SearchWithContext(ctx context.Context, query str
 		return nil, fmt.Errorf("%w: parse redis search results: %w", ErrRedisKnowledgeBackend, err)
 	}
 
-	return parseRedisSearchResults(results), nil
+	entries = parseRedisSearchResults(results)
+	if err := searchContextError(ctx); err != nil {
+		return nil, err
+	}
+	return entries, nil
+}
+
+// The socket deadline can fire just before the context timer updates Err.
+// Only attribute a timeout to the caller once its own deadline has passed.
+func searchContextError(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {
+		return context.DeadlineExceeded
+	}
+	return nil
 }
 
 func (r *RedisKnowledgeBackend) addEntries(ctx context.Context, contents []string) error {

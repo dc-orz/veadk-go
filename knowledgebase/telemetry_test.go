@@ -221,6 +221,11 @@ func TestCustomBackendKeepsOverrideResultsAndLimits(t *testing.T) {
 	docs := make([]ktypes.KnowledgeEntry, 21)
 	docs[0] = ktypes.KnowledgeEntry{Content: strings.Repeat("字", 1200), Metadata: []map[string]any{{"id": strings.Repeat("x", 257), "score": math.Inf(1), "filter": "private"}}}
 	docs[1] = ktypes.KnowledgeEntry{Content: "hidden", Metadata: []map[string]any{{"id": "kept", "score": json.Number("0")}}}
+	longScore := json.Number("0." + strings.Repeat("0", 4096))
+	docs[2] = ktypes.KnowledgeEntry{Metadata: []map[string]any{{"id": "bounded", "score": longScore}}}
+	atLimit := json.Number("0.5" + strings.Repeat("0", 253))
+	docs[3] = ktypes.KnowledgeEntry{Metadata: []map[string]any{{"score": atLimit}}}
+	docs[4] = ktypes.KnowledgeEntry{Metadata: []map[string]any{{"score": atLimit + "0"}}}
 	calls := 0
 	kb, err := NewKnowledgeBase(&overridingSearch{search: func(q string, opts ...map[string]any) ([]ktypes.KnowledgeEntry, error) {
 		calls++
@@ -243,6 +248,10 @@ func TestCustomBackendKeepsOverrideResultsAndLimits(t *testing.T) {
 	require.Len(t, preview, 20)
 	assert.Equal(t, map[string]any{"content": strings.Repeat("字", 1024)}, preview[0])
 	assert.Equal(t, map[string]any{"id": "kept", "score": float64(0)}, preview[1])
+	assert.Equal(t, map[string]any{"id": "bounded"}, preview[2])
+	assert.Equal(t, float64(0.5), preview[3]["score"])
+	assert.NotContains(t, preview[4], "score")
+	assert.Equal(t, longScore, results[2].Metadata[0]["score"])
 }
 
 type vikingTransport func(*http.Request) (*http.Response, error)
@@ -286,7 +295,13 @@ func (*knowledgeCaller) AgentName() string        { return "agent-1" }
 func TestVikingClientRetainsRetrievalCaller(t *testing.T) {
 	s := collectSearch(t, sdktrace.AlwaysSample())
 	kb := signedSearch(t, func(*http.Request) (*http.Response, error) { return reply(200, emptySearch) })
-	ctx := &knowledgeCaller{agent.NewStrictContextMock(t.Context())}
+	// Values saved by the previous invocation must not override the active ADK caller.
+	stale := context.WithValue(t.Context(), observability.ContextKeyAgentName, "previous")
+	stale = context.WithValue(stale, observability.ContextKeySessionID, "old-session")
+	stale = context.WithValue(stale, observability.ContextKeyUserID, "old-user")
+	stale = context.WithValue(stale, observability.ContextKeyAppName, "old-app")
+	stale = context.WithValue(stale, observability.ContextKeyInvocationID, "old-invocation")
+	ctx := &knowledgeCaller{agent.NewStrictContextMock(stale)}
 	_, err := kb.Search(ctx, "query")
 	require.NoError(t, err)
 	require.Len(t, s.Ended(), 2)
@@ -299,6 +314,28 @@ func TestVikingClientRetainsRetrievalCaller(t *testing.T) {
 		assert.Equal(t, ctx.AgentName(), attrs[observability.AttrGenAIAgentName], span.Name())
 	}
 	s.durations(t) // Caller identifiers must never become histogram labels.
+}
+
+func TestVikingClientCallerFallback(t *testing.T) {
+	for _, tc := range []struct {
+		name, scope, parentAgent string
+	}{
+		{"unrelated retrieval", "external", "another-agent"},
+		{"unknown caller", observability.InstrumentationName, observability.FallbackAgentName},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := collectSearch(t, sdktrace.AlwaysSample())
+			client := offlineVikingClient(t, emptySearch)
+			ctx, parent := otel.Tracer(tc.scope).Start(t.Context(), "retrieval")
+			defer parent.End()
+			parent.SetAttributes(attribute.String(observability.AttrGenAIAgentName, tc.parentAgent))
+			ctx = context.WithValue(ctx, observability.ContextKeyAgentName, "current")
+			_, err := client.SearchKnowledgeWithContext(ctx, "query", 1, false, 0, nil)
+			require.NoError(t, err)
+			require.Len(t, s.Ended(), 1)
+			assert.Equal(t, "current", searchAttrs(s.Ended()[0])[observability.AttrGenAIAgentName])
+		})
+	}
 }
 
 func TestKnowledgeDerivedContextKeepsCallerIdentity(t *testing.T) {
@@ -400,6 +437,8 @@ func TestSearchErrorOutcome(t *testing.T) {
 		{"http", 503, "bad gateway", "503"},
 		{"business", 200, `{"code":42,"message":"private"}`, "VikingBusinessError"},
 		{"invalid", 200, "{", "*errors.errorString"},
+		{"trailing garbage", 200, validVikingHit + " trailing", "*errors.errorString"},
+		{"second root", 200, validVikingHit + "{}", "*errors.errorString"},
 		{"missing", 200, `{"code":0}`, "*errors.errorString"},
 		{"missing_hit", 200, `{"code":0,"data":{"result_list":[null]}}`, "*errors.errorString"},
 		{"timeout", 0, "", "DeadlineExceeded"},

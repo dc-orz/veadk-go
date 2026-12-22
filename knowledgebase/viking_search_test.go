@@ -50,6 +50,35 @@ func TestVikingScoreFollowsHitAfterReordering(t *testing.T) {
 	check(-1, 0, false)
 }
 
+const validVikingHit = `{"code":0,"data":{"result_list":[{"content":"fixture"}]}}`
+
+func TestVikingSearchResponseSuffix(t *testing.T) {
+	for _, tc := range []struct {
+		name, suffix string
+		valid        bool
+	}{
+		{"whitespace", " \t\r\n", true},
+		{"garbage", " trailing", false},
+		{"second root", "\n{}", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := offlineVikingClient(t, validVikingHit+tc.suffix)
+			result, err := client.SearchKnowledgeWithContext(t.Context(), "query", 1, false, 0, nil)
+			if tc.valid {
+				require.NoError(t, err)
+				require.Len(t, result.Data.ResultList, 1)
+			} else {
+				assert.Error(t, err)
+				assert.Nil(t, result)
+			}
+			legacy, err := client.SearchKnowledge("query", 1, false, 0, nil)
+			require.NoError(t, err)
+			require.Len(t, legacy.Data.ResultList, 1)
+			assert.Equal(t, "fixture", legacy.Data.ResultList[0].Content)
+		})
+	}
+}
+
 func TestVikingMalformedSuccessfulResponses(t *testing.T) {
 	for _, tc := range []struct {
 		name string

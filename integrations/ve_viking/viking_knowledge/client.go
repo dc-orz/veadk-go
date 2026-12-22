@@ -352,6 +352,11 @@ func (c *Client) searchKnowledge(ctx context.Context, query string, topK int32, 
 	if err != nil {
 		return nil, err
 	}
+	// The shared decoder reads only the first value. The context-aware
+	// API allows only JSON whitespace after it.
+	if !legacy && !json.Valid(respBody) {
+		return nil, errors.New("invalid Viking search response JSON")
+	}
 	result, err = decodeSearchResult(respBody)
 	if err != nil {
 		return nil, err

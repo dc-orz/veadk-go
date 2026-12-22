@@ -67,8 +67,11 @@ Use `kb.Search(ctx, query, opts...)` to link the retrieval to the calling span.
 `LoadKnowledgeBaseTool` already uses this path. Local, Redis, OpenSearch and
 Viking also provide `SearchWithContext` on their concrete backend types.
 Local searches check cancellation before scanning, during scoring and around
-sorting. Derived contexts such as `context.WithTimeout` keep caller identifiers
+sorting. Redis applies the caller deadline to socket I/O and discards late
+results. Cancellation without a deadline may still wait for I/O to finish.
+Derived contexts such as `context.WithTimeout` keep caller identifiers
 when those values are available on the context or its active parent span.
+A Viking client span prefers identifiers resolved by its direct VeADK retrieval parent.
 
 The deprecated `kb.Backend.Search(query, opts...)` remains available. Built-in
 backends still record retrieval telemetry, including the client operation for
@@ -88,7 +91,8 @@ Failures use `error.type` and omit the count and previews. Viking preserves
 pairs receives new fields in the same format. Invalid point IDs are omitted.
 
 The Viking client's `SearchKnowledgeWithContext` returns an error for malformed
-success responses such as JSON `null`. Check the business code before reading
+success responses such as JSON `null`, trailing garbage or a second root value.
+Trailing whitespace is accepted. Check the business code before reading
 the data. The original `SearchKnowledge` keeps its return behavior. After
 filtering or reordering original hits, `Score(i)` reports the server score for
 the current hit, including an explicit zero. A missing score returns `(0, false)`.
@@ -97,6 +101,7 @@ The span content settings below apply to both layers. Previews are off by
 default. When enabled, `gen_ai.retrieval.query.text` holds up to 1,024 characters
 and `gen_ai.retrieval.documents` is a JSON string with up to 20 hits sharing
 1,024 characters of text. Identifiers longer than 256 characters are omitted.
+The preview omits `json.Number` scores longer than 256 bytes. Returned metadata stays intact.
 `veadk.knowledge.viking.request` and `veadk.knowledge.viking.response` contain
 bounded JSON summaries. The client histogram includes the collection name
 (`gen_ai.knowledge.collection`) even with previews off. A client configured with

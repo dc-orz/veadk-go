@@ -86,26 +86,6 @@ func (p *veadkSpanProcessor) setCommonAttributes(ctx context.Context, span sdktr
 		provider = getStringAttribute(span.Attributes(), AttrGenAISystem, provider)
 	}
 
-	// Standard context wrappers hide ADK methods. Use identifiers from the
-	// active tool or retrieval span, then prefer values from the caller itself.
-	if knowledge {
-		var attrs []attribute.KeyValue
-		if parent != nil {
-			attrs = parent.Attributes()
-		}
-		identity := func(key contextKey, attr, fallback string) string {
-			if value, ok := ctx.Value(key).(string); ok && value != "" {
-				return value
-			}
-			return getStringAttribute(attrs, attr, fallback)
-		}
-		sessionID = identity(ContextKeySessionID, AttrGenAISessionID, sessionID)
-		userID = identity(ContextKeyUserID, AttrGenAIUserID, userID)
-		appName = identity(ContextKeyAppName, AttrGenAIAppName, appName)
-		invocationID = identity(ContextKeyInvocationID, AttrGenAIInvocationID, invocationID)
-		agentName = identity(ContextKeyAgentName, AttrGenAIAgentName, agentName)
-	}
-
 	if ivc, ok := ctx.(agent.InvocationContext); ok {
 		if s := ivc.Session(); s != nil {
 			if s.ID() != "" {
@@ -142,6 +122,35 @@ func (p *veadkSpanProcessor) setCommonAttributes(ctx context.Context, span sdktr
 		if cctx.AgentName() != "" {
 			agentName = cctx.AgentName()
 		}
+	}
+
+	if knowledge {
+		var attrs []attribute.KeyValue
+		if parent != nil {
+			attrs = parent.Attributes()
+		}
+		// Starting the retrieval wraps the ADK context and hides its methods.
+		// The client must inherit the resolved caller before trying stale context keys.
+		inherit := span.Name() == vikingSpan && parent != nil &&
+			parent.Name() == retrievalSpan && parent.InstrumentationScope().Name == InstrumentationName
+		identity := func(key contextKey, attr, caller, fallback string) string {
+			parentValue := getStringAttribute(attrs, attr, fallback)
+			if inherit && parentValue != fallback {
+				return parentValue
+			}
+			if caller != fallback {
+				return caller
+			}
+			if value, ok := ctx.Value(key).(string); ok && value != "" {
+				return value
+			}
+			return parentValue
+		}
+		sessionID = identity(ContextKeySessionID, AttrGenAISessionID, sessionID, FallbackSessionID)
+		userID = identity(ContextKeyUserID, AttrGenAIUserID, userID, FallbackUserID)
+		appName = identity(ContextKeyAppName, AttrGenAIAppName, appName, FallbackAppName)
+		invocationID = identity(ContextKeyInvocationID, AttrGenAIInvocationID, invocationID, FallbackInvocationID)
+		agentName = identity(ContextKeyAgentName, AttrGenAIAgentName, agentName, FallbackAgentName)
 	}
 
 	span.SetAttributes(

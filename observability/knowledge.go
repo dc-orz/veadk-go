@@ -35,14 +35,15 @@ import (
 )
 
 const (
-	retrievalSpan      = "retrieval"
-	vikingSpan         = "knowledge_search_knowledge"
-	retrievalQuery     = "gen_ai.retrieval.query.text"
-	retrievalDocuments = "gen_ai.retrieval.documents"
-	vikingRequest      = "veadk.knowledge.viking.request"
-	vikingResponse     = "veadk.knowledge.viking.response"
-	maxKnowledgeHits   = 20
-	maxKnowledgeText   = 1024
+	retrievalSpan          = "retrieval"
+	vikingSpan             = "knowledge_search_knowledge"
+	retrievalQuery         = "gen_ai.retrieval.query.text"
+	retrievalDocuments     = "gen_ai.retrieval.documents"
+	vikingRequest          = "veadk.knowledge.viking.request"
+	vikingResponse         = "veadk.knowledge.viking.response"
+	maxKnowledgeHits       = 20
+	maxKnowledgeText       = 1024
+	maxKnowledgeScoreBytes = 256
 )
 
 type knowledgeOperation struct {
@@ -243,6 +244,10 @@ func knowledgeDocuments(entries []ktypes.KnowledgeEntry) []map[string]any {
 		if raw, ok := entry.MetadataValue("score"); ok {
 			switch score := raw.(type) {
 			case json.Number:
+				// json.Marshal preserves the entire literal, even for values like 0.000...
+				if len(score) > maxKnowledgeScoreBytes {
+					break
+				}
 				if _, err := score.Float64(); err == nil && json.Valid([]byte(score)) {
 					doc["score"] = score
 				}
