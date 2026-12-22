@@ -103,11 +103,25 @@ and `gen_ai.retrieval.documents` is a JSON string with up to 20 hits sharing
 1,024 characters of text. Identifiers longer than 256 characters are omitted.
 The preview omits `json.Number` scores longer than 256 bytes. Returned metadata stays intact.
 `veadk.knowledge.viking.request` and `veadk.knowledge.viking.response` contain
-bounded JSON summaries. The client histogram includes the collection name
-(`gen_ai.knowledge.collection`) even with previews off. A client configured with
+bounded JSON summaries.
+
+### Protecting Viking collection names
+
+Use non-sensitive collection names. The client span and histogram both include
+`gen_ai.knowledge.collection` even with previews off. A client configured with
 only `ResourceID` uses `<unknown_collection>` to keep the resource ID private.
-Avoid sensitive collection names or filter this dimension in a metric view
-before export.
+
+If you must hide the name, apply all three steps before export.
+
+1. Exclude `gen_ai.knowledge.collection` from every metric View matching
+   `knowledge.client.operation.duration`.
+2. Disable exemplars on each affected `MeterProvider`. Set
+   `OTEL_METRICS_EXEMPLAR_FILTER=always_off` before creating the provider or use
+   `sdkmetric.WithExemplarFilter(exemplar.AlwaysOffFilter)`. The Go SDK can retain
+   attributes removed by a View in exemplar `FilteredAttributes` for sampled
+   spans by default, or even for unsampled spans with `always_on`.
+3. Separately remove or redact the attribute on `knowledge_search_knowledge`
+   spans. Metric settings do not affect span attributes.
 
 ## Configuration
 

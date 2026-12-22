@@ -91,9 +91,21 @@ Viking 客户端的 `SearchKnowledgeWithContext` 遇到 JSON `null`、尾随垃�
 `gen_ai.retrieval.documents` 为 JSON 字符串，最多包含 20 条命中，正文合计最多 1,024 个字符。
 预览会省略超过 256 个字符的标识符和超过 256 字节的 `json.Number` 分数，返回的元数据不受影响。
 `veadk.knowledge.viking.request` 和 `veadk.knowledge.viking.response`
-记录有长度限制的 JSON 摘要。关闭预览后，客户端直方图仍包含集合名（`gen_ai.knowledge.collection`）。
+记录有长度限制的 JSON 摘要。
+
+### 保护 Viking 集合名
+
+请使用不含敏感信息的集合名。关闭预览后，客户端 Span 和直方图仍包含集合名（`gen_ai.knowledge.collection`）。
 仅配置 `ResourceID` 时，集合名使用 `<unknown_collection>`，不会导出原始资源 ID。
-请避免在集合名中使用敏感信息，或在导出前通过指标视图过滤这个维度。
+
+如需隐藏集合名，请在导出前完成以下三步。
+
+1. 在所有匹配 `knowledge.client.operation.duration` 的指标视图（View）中过滤掉 `gen_ai.knowledge.collection`。
+2. 为每个相关的 `MeterProvider` 禁用 exemplar。创建前设置 `OTEL_METRICS_EXEMPLAR_FILTER=always_off`，
+   或在创建时传入 `sdkmetric.WithExemplarFilter(exemplar.AlwaysOffFilter)`。
+   Go SDK 默认可能在已采样 Span 对应的 exemplar 的 `FilteredAttributes` 中保留 View 过滤掉的属性。
+   使用 `always_on` 时，即使 Span 未被采样也可能保留。
+3. 单独移除或脱敏 `knowledge_search_knowledge` Span 上的集合名属性。指标设置不会影响 Span 属性。
 
 ## 配置
 
