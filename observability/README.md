@@ -114,7 +114,9 @@ only `ResourceID` uses `<unknown_collection>` to keep the resource ID private.
 If you must hide the name, apply all three steps before export.
 
 1. Exclude `gen_ai.knowledge.collection` from every metric View matching
-   `knowledge.client.operation.duration`.
+   `knowledge.client.operation.duration`. Configure these Views on the
+   `MeterProvider` that searches use after initialization. VeADK can replace
+   the global provider when it initializes metrics.
 2. Disable exemplars on each affected `MeterProvider`. Set
    `OTEL_METRICS_EXEMPLAR_FILTER=always_off` before creating the provider or use
    `sdkmetric.WithExemplarFilter(exemplar.AlwaysOffFilter)`. The Go SDK can retain

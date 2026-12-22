@@ -6,14 +6,19 @@ package builtin_tools
 import (
 	"context"
 	"encoding/json"
+	"net/http"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/volcengine/veadk-go/v2/integrations/ve_tos"
+	"github.com/volcengine/veadk-go/v2/integrations/ve_viking/viking_knowledge"
 	"github.com/volcengine/veadk-go/v2/knowledgebase"
 	"github.com/volcengine/veadk-go/v2/knowledgebase/backend/local_knowledge_backend"
+	"github.com/volcengine/veadk-go/v2/knowledgebase/backend/viking_knowledge_backend"
 	"github.com/volcengine/veadk-go/v2/knowledgebase/ktypes"
 	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/codes"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"google.golang.org/adk/v2/agent"
@@ -83,12 +88,17 @@ func TestLoadKnowledgeBaseToolRunSearchesLocalKnowledge(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 1, backend.searchCalls)
 	assert.Equal(t, "launch code", backend.lastQuery)
+	requireKnowledgeHit(t, result, "The knowledge base launch code is KB-4107.")
+}
+
+func requireKnowledgeHit(t *testing.T, result map[string]any, content string) {
+	t.Helper()
 	data, err := json.Marshal(result)
 	require.NoError(t, err)
 	var decoded KnowledgeBaseResult
 	require.NoError(t, json.Unmarshal(data, &decoded))
 	require.Len(t, decoded.Result, 1)
-	assert.Equal(t, "The knowledge base launch code is KB-4107.", decoded.Result[0].Content)
+	assert.Equal(t, content, decoded.Result[0].Content)
 }
 
 func TestLoadKnowledgeBaseToolRunRejectsInvalidArguments(t *testing.T) {
@@ -110,7 +120,8 @@ func TestLoadKnowledgeBaseToolRunRejectsInvalidArguments(t *testing.T) {
 	}
 }
 
-func TestKnowledgeToolUsesCallingSpan(t *testing.T) {
+func recordKnowledgeToolSpans(t *testing.T) *tracetest.SpanRecorder {
+	t.Helper()
 	t.Setenv("OTEL_SDK_DISABLED", "false")
 	old := otel.GetTracerProvider()
 	rec := tracetest.NewSpanRecorder()
@@ -120,6 +131,11 @@ func TestKnowledgeToolUsesCallingSpan(t *testing.T) {
 		otel.SetTracerProvider(old)
 		require.NoError(t, tp.Shutdown(context.Background()))
 	})
+	return rec
+}
+
+func TestKnowledgeToolUsesCallingSpan(t *testing.T) {
+	rec := recordKnowledgeToolSpans(t)
 	kb, err := knowledgebase.NewKnowledgeBase(ktypes.LocalBackend)
 	require.NoError(t, err)
 	tool, err := LoadKnowledgeBaseTool(kb)
@@ -134,4 +150,58 @@ func TestKnowledgeToolUsesCallingSpan(t *testing.T) {
 	span := rec.Ended()[0]
 	assert.Equal(t, "retrieval", span.Name())
 	assert.Equal(t, parent.SpanContext().SpanID(), span.Parent().SpanID())
+}
+
+func TestKnowledgeToolVikingResponseSuffix(t *testing.T) {
+	for _, tc := range []struct {
+		name, suffix string
+		wantError    bool
+	}{
+		{"whitespace", " \t\r\n", false},
+		{"second root", "\n{}", true},
+		{"garbage", " trailing", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := recordKnowledgeToolSpans(t)
+			old := http.DefaultClient
+			t.Cleanup(func() { http.DefaultClient = old })
+			requests := 0
+			http.DefaultClient = newMockHTTPClient(func(req *http.Request) (*http.Response, error) {
+				if req.URL.Path == viking_knowledge.CollectionInfoPath {
+					return newJSONResponse(http.StatusOK, `{"code":0}`), nil
+				}
+				require.Equal(t, viking_knowledge.SearchKnowledgePath, req.URL.Path)
+				requests++
+				return newJSONResponse(http.StatusOK, `{"code":0,"data":{"result_list":[{"content":"fixture"}]}}`+tc.suffix), nil
+			})
+			kb, err := knowledgebase.NewKnowledgeBase(ktypes.VikingBackend, knowledgebase.WithBackendConfig(&viking_knowledge_backend.Config{
+				Index: "test_collection", AK: "sample", SK: "sample", Region: "cn-beijing", Project: "default",
+				TosConfig: &ve_tos.Config{Endpoint: "https://test.invalid", Bucket: "test-knowledge", Region: "cn-beijing"},
+			}))
+			require.NoError(t, err)
+			tool, err := LoadKnowledgeBaseTool(kb)
+			require.NoError(t, err)
+			ctx, parent := otel.Tracer("test").Start(t.Context(), "execute_tool knowledge_base")
+			defer parent.End()
+			invocation := &knowledgeToolInvocation{StrictContextMock: agent.NewStrictContextMock(ctx)}
+			toolCtx := agent.NewToolContext(invocation, "test-call", nil, nil)
+			result, err := tool.(runnableKnowledgeTool).Run(toolCtx, map[string]any{"query": "test"})
+			require.Equal(t, 1, requests)
+			if tc.wantError {
+				require.Error(t, err)
+				assert.Empty(t, result)
+			} else {
+				require.NoError(t, err)
+				requireKnowledgeHit(t, result, "fixture")
+			}
+			require.Len(t, rec.Ended(), 2)
+			client, retrieval := rec.Ended()[0], rec.Ended()[1]
+			assert.Equal(t, "retrieval", retrieval.Name())
+			assert.Equal(t, "knowledge_search_knowledge", client.Name())
+			assert.True(t, parent.SpanContext().Equal(retrieval.Parent()))
+			assert.True(t, retrieval.SpanContext().Equal(client.Parent()))
+			assert.Equal(t, tc.wantError, client.Status().Code == codes.Error)
+			assert.Equal(t, tc.wantError, retrieval.Status().Code == codes.Error)
+		})
+	}
 }

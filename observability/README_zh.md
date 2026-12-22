@@ -101,6 +101,7 @@ Viking 客户端的 `SearchKnowledgeWithContext` 遇到 JSON `null`、尾随垃�
 如需隐藏集合名，请在导出前完成以下三步。
 
 1. 在所有匹配 `knowledge.client.operation.duration` 的指标视图（View）中过滤掉 `gen_ai.knowledge.collection`。
+   VeADK 初始化指标时可能替换全局 `MeterProvider`，请确保这些视图配置在初始化后检索实际使用的提供方上。
 2. 为每个相关的 `MeterProvider` 禁用 exemplar。创建前设置 `OTEL_METRICS_EXEMPLAR_FILTER=always_off`，
    或在创建时传入 `sdkmetric.WithExemplarFilter(exemplar.AlwaysOffFilter)`。
    Go SDK 默认可能在已采样 Span 对应的 exemplar 的 `FilteredAttributes` 中保留 View 过滤掉的属性。

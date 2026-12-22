@@ -65,7 +65,7 @@ type searchSignals struct {
 	reader *sdkmetric.ManualReader
 }
 
-func collectSearch(t *testing.T, sampler sdktrace.Sampler) searchSignals {
+func collectSearch(t *testing.T, sampler sdktrace.Sampler, opts ...sdkmetric.Option) searchSignals {
 	t.Helper()
 	t.Setenv("OTEL_SDK_DISABLED", "false")
 	t.Setenv("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", "")
@@ -76,7 +76,7 @@ func collectSearch(t *testing.T, sampler sdktrace.Sampler) searchSignals {
 	s := searchSignals{tracetest.NewSpanRecorder(), sdkmetric.NewManualReader()}
 	previousTP, previousMP := otel.GetTracerProvider(), otel.GetMeterProvider()
 	tp := sdktrace.NewTracerProvider(sdktrace.WithSampler(sampler), sdktrace.WithSpanProcessor(observability.NewVeADKSpanProcessor()), sdktrace.WithSpanProcessor(s.SpanRecorder))
-	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(s.reader))
+	mp := sdkmetric.NewMeterProvider(append(opts, sdkmetric.WithReader(s.reader))...)
 	otel.SetTracerProvider(tp)
 	otel.SetMeterProvider(mp)
 	t.Cleanup(func() {
@@ -504,6 +504,36 @@ func TestVikingSpanNameDoesNotOverrideOtherScopes(t *testing.T) {
 	require.Len(t, s.Ended(), 2)
 	assert.Equal(t, "external", searchAttrs(s.Ended()[0])["gen_ai.system"])
 	assert.Equal(t, "different", searchAttrs(s.Ended()[1])["gen_ai.system"])
+}
+
+func TestVikingCollectionViewAndExemplars(t *testing.T) {
+	const key = "gen_ai.knowledge.collection"
+	view := sdkmetric.NewView(sdkmetric.Instrument{Name: clientDuration}, sdkmetric.Stream{
+		AttributeFilter: attribute.NewDenyKeysFilter(key),
+	})
+	for _, filter := range []string{"trace_based", "always_off"} {
+		t.Run(filter, func(t *testing.T) {
+			t.Setenv("OTEL_METRICS_EXEMPLAR_FILTER", filter)
+			s := collectSearch(t, sdktrace.AlwaysSample(), sdkmetric.WithView(view))
+			t.Setenv("OBSERVABILITY_OPENTELEMETRY_TRACE_CONTENT", "false")
+			client := offlineVikingClient(t, emptySearch)
+			_, err := client.SearchKnowledgeWithContext(t.Context(), "query", 1, false, 0, nil)
+			require.NoError(t, err)
+
+			require.Len(t, s.Ended(), 1)
+			attrs := searchAttrs(s.Ended()[0])
+			assert.Equal(t, client.Index, attrs[key])
+			assert.NotContains(t, attrs, "veadk.knowledge.viking.request")
+			dp := s.durations(t)[clientDuration]
+			assert.False(t, dp.Attributes.HasValue(key))
+			if filter == "always_off" {
+				assert.Empty(t, dp.Exemplars)
+			} else {
+				require.Len(t, dp.Exemplars, 1)
+				assert.Contains(t, dp.Exemplars[0].FilteredAttributes, attribute.String(key, client.Index))
+			}
+		})
+	}
 }
 
 func TestVikingSearchSpansAndContent(t *testing.T) {

@@ -139,6 +139,28 @@ func TestLegacyVikingBackendResponse(t *testing.T) {
 	}
 }
 
+func TestLegacyVikingSearchKeepsNestedSearchStrict(t *testing.T) {
+	// Leave the request context unwrapped by tracing to catch a leaked legacy marker.
+	t.Setenv("OTEL_SDK_DISABLED", "true")
+	var kb *KnowledgeBase
+	calls := 0
+	kb = signedSearch(t, func(req *http.Request) (*http.Response, error) {
+		calls++
+		if calls == 1 {
+			hits, err := kb.Search(req.Context(), "inner")
+			assert.ErrorIs(t, err, viking_knowledge_backend.ErrVikingKnowledgeBaseSearch)
+			assert.Nil(t, hits)
+		}
+		return reply(http.StatusOK, validVikingHit+"{}")
+	})
+	var legacy legacySearcher = kb.Backend
+	hits, err := legacy.Search("outer")
+	require.NoError(t, err)
+	require.Len(t, hits, 1)
+	assert.Equal(t, "fixture", hits[0].Content)
+	assert.Equal(t, 2, calls)
+}
+
 func TestVikingMalformedSuccessfulResponses(t *testing.T) {
 	for _, tc := range []struct {
 		name string
