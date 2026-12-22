@@ -41,6 +41,7 @@ import (
 	"github.com/volcengine/veadk-go/v2/observability"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/baggage"
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/metric"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
@@ -292,16 +293,84 @@ func (*knowledgeCaller) InvocationID() string     { return "invocation-1" }
 func (*knowledgeCaller) AppName() string          { return "app-1" }
 func (*knowledgeCaller) AgentName() string        { return "agent-1" }
 
-func TestVikingClientRetainsRetrievalCaller(t *testing.T) {
-	s := collectSearch(t, sdktrace.AlwaysSample())
-	kb := signedSearch(t, func(*http.Request) (*http.Response, error) { return reply(200, emptySearch) })
+func currentKnowledgeCaller(t *testing.T) *knowledgeCaller {
+	t.Helper()
 	// Values saved by the previous invocation must not override the active ADK caller.
 	stale := context.WithValue(t.Context(), observability.ContextKeyAgentName, "previous")
 	stale = context.WithValue(stale, observability.ContextKeySessionID, "old-session")
 	stale = context.WithValue(stale, observability.ContextKeyUserID, "old-user")
 	stale = context.WithValue(stale, observability.ContextKeyAppName, "old-app")
 	stale = context.WithValue(stale, observability.ContextKeyInvocationID, "old-invocation")
-	ctx := &knowledgeCaller{agent.NewStrictContextMock(stale)}
+	return &knowledgeCaller{agent.NewStrictContextMock(stale)}
+}
+
+type dropRetrievalSampler struct {
+	sdktrace.Sampler
+	parent trace.SpanContext
+}
+
+func (s *dropRetrievalSampler) ShouldSample(p sdktrace.SamplingParameters) sdktrace.SamplingResult {
+	if p.Name == "retrieval" {
+		return sdktrace.SamplingResult{Decision: sdktrace.Drop}
+	}
+	if p.Kind == trace.SpanKindClient {
+		s.parent = trace.SpanContextFromContext(p.ParentContext)
+	}
+	return s.Sampler.ShouldSample(p)
+}
+
+func TestVikingClientAfterDroppedRetrieval(t *testing.T) {
+	sampler := &dropRetrievalSampler{Sampler: sdktrace.AlwaysSample()}
+	s := collectSearch(t, sampler)
+	ctx := currentKnowledgeCaller(t)
+	kb := signedSearch(t, func(req *http.Request) (*http.Response, error) {
+		assert.Empty(t, req.Header.Get("Baggage"))
+		assert.Zero(t, baggage.FromContext(req.Context()).Len())
+		return reply(200, emptySearch)
+	})
+	_, err := kb.Search(ctx, "query")
+	require.NoError(t, err)
+	require.Len(t, s.Ended(), 1)
+	client := s.Ended()[0]
+	require.Equal(t, "knowledge_search_knowledge", client.Name())
+	require.True(t, client.SpanContext().IsSampled())
+	require.True(t, sampler.parent.IsValid())
+	assert.False(t, sampler.parent.IsSampled())
+	assert.Equal(t, sampler.parent.SpanID(), client.Parent().SpanID())
+	assert.Equal(t, sampler.parent.TraceID(), client.SpanContext().TraceID())
+	attrs := searchAttrs(client)
+	assert.Equal(t, ctx.SessionID(), attrs[observability.AttrGenAISessionID])
+	assert.Equal(t, ctx.UserID(), attrs[observability.AttrGenAIUserID])
+	assert.Equal(t, ctx.InvocationID(), attrs[observability.AttrGenAIInvocationID])
+	assert.Equal(t, ctx.AppName(), attrs[observability.AttrGenAIAppName])
+	assert.Equal(t, ctx.AgentName(), attrs[observability.AttrGenAIAgentName])
+	durations := s.durations(t)
+	assert.Equal(t, uint64(1), durations[clientDuration].Count)
+	assert.Equal(t, uint64(1), durations[retrievalDuration].Count)
+}
+
+func TestDroppedRetrievalCallerOnlyAppliesToDirectChild(t *testing.T) {
+	s := collectSearch(t, &dropRetrievalSampler{Sampler: sdktrace.AlwaysSample()})
+	client := offlineVikingClient(t, emptySearch)
+	ctx, finish := observability.StartKnowledgeRetrieval(currentKnowledgeCaller(t), ktypes.VikingBackend, "query", 1)
+	var hits []ktypes.KnowledgeEntry
+	var err error
+	defer finish(&hits, &err)
+	// Keep the context values but switch to an unrelated non-recording parent.
+	parent := trace.SpanContextFromContext(ctx).WithSpanID(trace.SpanID{1})
+	ctx = trace.ContextWithSpanContext(ctx, parent)
+	ctx = context.WithValue(ctx, observability.ContextKeySessionID, "different-session")
+	_, err = client.SearchKnowledgeWithContext(ctx, "query", 1, false, 0, nil)
+	require.NoError(t, err)
+	require.Len(t, s.Ended(), 1)
+	assert.Equal(t, parent.SpanID(), s.Ended()[0].Parent().SpanID())
+	assert.Equal(t, "different-session", searchAttrs(s.Ended()[0])[observability.AttrGenAISessionID])
+}
+
+func TestVikingClientRetainsRetrievalCaller(t *testing.T) {
+	s := collectSearch(t, sdktrace.AlwaysSample())
+	kb := signedSearch(t, func(*http.Request) (*http.Response, error) { return reply(200, emptySearch) })
+	ctx := currentKnowledgeCaller(t)
 	_, err := kb.Search(ctx, "query")
 	require.NoError(t, err)
 	require.Len(t, s.Ended(), 2)

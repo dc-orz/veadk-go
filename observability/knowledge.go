@@ -31,6 +31,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/metric"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/trace"
 )
 
@@ -172,10 +173,22 @@ func StartKnowledgeRetrieval(ctx context.Context, backend, query string, topK in
 	if backend == ktypes.VikingBackend {
 		attrs = append(attrs, attribute.String("gen_ai.provider.name", ModelProviderVolcengine))
 	}
-	ctx, op := startKnowledge(ctx, retrievalSpan, []attribute.KeyValue{attribute.String("veadk.knowledge.backend", backend)}, attrs)
-	return ctx, func(entries *[]ktypes.KnowledgeEntry, err *error) {
+	next, op := startKnowledge(ctx, retrievalSpan, []attribute.KeyValue{attribute.String("veadk.knowledge.backend", backend)}, attrs)
+	if backend == ktypes.VikingBackend && op != nil && op.span != nil {
+		guardKnowledgeTelemetry(func() {
+			if !op.span.IsRecording() {
+				// Dropped retrievals have no OnStart attributes. Resolve the original
+				// ADK caller for a sampled client directly under this retrieval only.
+				parent, _ := trace.SpanFromContext(ctx).(sdktrace.ReadOnlySpan)
+				sc := op.span.SpanContext()
+				caller := resolveSpanCaller(ctx, parent, retrievalSpan)
+				next = context.WithValue(next, retrievalCallerKey{sc.TraceID(), sc.SpanID()}, caller)
+			}
+		})
+	}
+	return next, func(entries *[]ktypes.KnowledgeEntry, err *error) {
 		p := recover()
-		op.finish(ctx, *err, p != nil, func(span trace.Span) {
+		op.finish(next, *err, p != nil, func(span trace.Span) {
 			span.SetAttributes(attribute.Int("veadk.retrieval.result_count", len(*entries)))
 			if captureSpanContent() {
 				text, _ := knowledgePreview(query, maxKnowledgeText)

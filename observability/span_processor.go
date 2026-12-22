@@ -64,12 +64,6 @@ func (p *veadkSpanProcessor) ForceFlush(context.Context) error { return nil }
 
 func (p *veadkSpanProcessor) setCommonAttributes(ctx context.Context, span sdktrace.ReadWriteSpan) {
 	provider := FallbackModelProvider
-	sessionID := FallbackSessionID
-	userID := FallbackUserID
-	appName := FallbackAppName
-	invocationID := FallbackInvocationID
-	agentName := FallbackAgentName
-
 	parent, _ := trace.SpanFromContext(ctx).(sdktrace.ReadOnlySpan)
 	knowledgeName := span.Name() == retrievalSpan || span.Name() == vikingSpan
 	knowledge := knowledgeName && span.InstrumentationScope().Name == InstrumentationName
@@ -85,6 +79,54 @@ func (p *veadkSpanProcessor) setCommonAttributes(ctx context.Context, span sdktr
 		// An unrelated instrumenter may use the same span name.
 		provider = getStringAttribute(span.Attributes(), AttrGenAISystem, provider)
 	}
+
+	var operation string
+	if knowledge {
+		operation = span.Name()
+	}
+	caller := resolveSpanCaller(ctx, parent, operation)
+	span.SetAttributes(
+		attribute.String(AttrCozeloopReportSource, DefaultCozeLoopReportSource),
+		attribute.String(AttrGenAISystem, provider),
+		attribute.String(AttrGenAISystemVersion, Version),
+		attribute.String(AttrInstrumentation, Version),
+		attribute.String(AttrCozeloopCallType, GetCallType(ctx)),
+		attribute.String(AttrGenAISessionID, caller.sessionID),
+		attribute.String(AttrSessionID, caller.sessionID),
+		attribute.String(AttrGenAIUserID, caller.userID),
+		attribute.String(AttrUserID, caller.userID),
+		attribute.String(AttrGenAIAppName, caller.appName),
+		attribute.String(AttrAppNameUnderline, caller.appName),
+		attribute.String(AttrAppNameDot, caller.appName),
+		attribute.String(AttrGenAIInvocationID, caller.invocationID),
+		attribute.String(AttrInvocationID, caller.invocationID),
+		attribute.String(AttrGenAIAgentName, caller.agentName),
+		attribute.String(AttrAgentName, caller.agentName),
+		attribute.String(AttrAgentNameDot, caller.agentName),
+	)
+}
+
+type spanCaller struct {
+	sessionID, userID, appName, invocationID, agentName string
+}
+
+type retrievalCallerKey struct {
+	traceID trace.TraceID
+	spanID  trace.SpanID
+}
+
+func resolveSpanCaller(ctx context.Context, parent sdktrace.ReadOnlySpan, knowledgeOp string) spanCaller {
+	if knowledgeOp == vikingSpan && parent == nil {
+		sc := trace.SpanContextFromContext(ctx)
+		if saved, ok := ctx.Value(retrievalCallerKey{sc.TraceID(), sc.SpanID()}).(spanCaller); ok {
+			return saved
+		}
+	}
+	sessionID := FallbackSessionID
+	userID := FallbackUserID
+	appName := FallbackAppName
+	invocationID := FallbackInvocationID
+	agentName := FallbackAgentName
 
 	if ivc, ok := ctx.(agent.InvocationContext); ok {
 		if s := ivc.Session(); s != nil {
@@ -124,14 +166,14 @@ func (p *veadkSpanProcessor) setCommonAttributes(ctx context.Context, span sdktr
 		}
 	}
 
-	if knowledge {
+	if knowledgeOp != "" {
 		var attrs []attribute.KeyValue
 		if parent != nil {
 			attrs = parent.Attributes()
 		}
 		// Starting the retrieval wraps the ADK context and hides its methods.
 		// The client must inherit the resolved caller before trying stale context keys.
-		inherit := span.Name() == vikingSpan && parent != nil &&
+		inherit := knowledgeOp == vikingSpan && parent != nil &&
 			parent.Name() == retrievalSpan && parent.InstrumentationScope().Name == InstrumentationName
 		identity := func(key contextKey, attr, caller, fallback string) string {
 			parentValue := getStringAttribute(attrs, attr, fallback)
@@ -153,25 +195,7 @@ func (p *veadkSpanProcessor) setCommonAttributes(ctx context.Context, span sdktr
 		agentName = identity(ContextKeyAgentName, AttrGenAIAgentName, agentName, FallbackAgentName)
 	}
 
-	span.SetAttributes(
-		attribute.String(AttrCozeloopReportSource, DefaultCozeLoopReportSource),
-		attribute.String(AttrGenAISystem, provider),
-		attribute.String(AttrGenAISystemVersion, Version),
-		attribute.String(AttrInstrumentation, Version),
-		attribute.String(AttrCozeloopCallType, GetCallType(ctx)),
-		attribute.String(AttrGenAISessionID, sessionID),
-		attribute.String(AttrSessionID, sessionID),
-		attribute.String(AttrGenAIUserID, userID),
-		attribute.String(AttrUserID, userID),
-		attribute.String(AttrGenAIAppName, appName),
-		attribute.String(AttrAppNameUnderline, appName),
-		attribute.String(AttrAppNameDot, appName),
-		attribute.String(AttrGenAIInvocationID, invocationID),
-		attribute.String(AttrInvocationID, invocationID),
-		attribute.String(AttrGenAIAgentName, agentName),
-		attribute.String(AttrAgentName, agentName),
-		attribute.String(AttrAgentNameDot, agentName),
-	)
+	return spanCaller{sessionID, userID, appName, invocationID, agentName}
 }
 
 func (p *veadkSpanProcessor) setSemanticAttributes(ctx context.Context, span sdktrace.ReadWriteSpan) {
